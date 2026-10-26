@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 外环雷达圈 -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M54,26A28,28 0 1,1 53.99,26Z" />
+    <!-- 电视/仓库圆角框 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,37h40c3.3,0 6,2.7 6,6v22c0,3.3 -2.7,6 -6,6H34c-3.3,0 -6,-2.7 -6,-6V43c0,-3.3 2.7,-6 6,-6z" />
+    <!-- 内部播放+闪电测速标志 -->
+    <path
+        android:fillColor="#FF2563EB"
+        android:pathData="M48,45v18l16,-9z" />
+    <!-- 底部支架 -->
+    <path
+        android:fillColor="#E6FFFFFF"
+        android:pathData="M44,74h20c1.1,0 2,0.9 2,2s-0.9,2 -2,2H44c-1.1,0 -2,-0.9 -2,-2s0.9,-2 2,-2z" />
+</vector>

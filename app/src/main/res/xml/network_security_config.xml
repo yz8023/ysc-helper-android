@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 允许对传统影视仓明文 HTTP 源发起探测（由应用层 UrlSecurityValidator 动态控制是否拦截 HTTP 并标注明文风险），仅信任系统级 CA 防止第三方抓包证书中间人注入 -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
