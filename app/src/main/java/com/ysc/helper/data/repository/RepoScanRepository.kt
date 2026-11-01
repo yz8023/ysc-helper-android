@@ -10,6 +10,7 @@ import com.ysc.helper.data.local.ScanHistoryDao
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.engine.MultiThreadProbeEngine
 import com.ysc.helper.model.ExportedUrlsConfig
+import com.ysc.helper.model.LiveScanSnapshot
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.ScanStatistics
@@ -33,11 +34,13 @@ class RepoScanRepository(
     private val historyDao: ScanHistoryDao
 ) {
     companion object {
-        private const val MAX_HISTORY_KEEP = 20
+        private const val MAX_HISTORY_KEEP = 30
         private val KEY_CONCURRENCY = intPreferencesKey("max_concurrency")
         private val KEY_SAMPLES = intPreferencesKey("speed_samples")
         private val KEY_HTTPS_ONLY = booleanPreferencesKey("https_only")
         private val KEY_CUSTOM_SEEDS = stringPreferencesKey("custom_seeds_json")
+        private val KEY_BATCH_INPUT = stringPreferencesKey("batch_input_text")
+        private val KEY_DISCOVERED_LIVES = stringPreferencesKey("discovered_lives_json")
     }
 
     @Serializable
@@ -77,11 +80,27 @@ class RepoScanRepository(
         else runCatching { snapshotJson.decodeFromString<List<SeedLine>>(raw) }.getOrDefault(emptyList())
     }
 
+    val batchInputTextFlow: Flow<String> = appContext.dataStore.data.map { prefs ->
+        prefs[KEY_BATCH_INPUT].orEmpty()
+    }
+
+    val discoveredLiveUrlsFlow: Flow<List<String>> = appContext.dataStore.data.map { prefs ->
+        val raw = prefs[KEY_DISCOVERED_LIVES].orEmpty()
+        if (raw.isBlank()) emptyList()
+        else runCatching { snapshotJson.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
     suspend fun updateSettings(settings: ProbeSettings) {
         appContext.dataStore.edit { prefs ->
             prefs[KEY_CONCURRENCY] = settings.maxConcurrency.coerceIn(4, 32)
             prefs[KEY_SAMPLES] = settings.speedSamples.coerceIn(1, 3)
             prefs[KEY_HTTPS_ONLY] = settings.httpsOnly
+        }
+    }
+
+    suspend fun saveBatchInputText(text: String) {
+        appContext.dataStore.edit { prefs ->
+            prefs[KEY_BATCH_INPUT] = text
         }
     }
 
@@ -102,7 +121,7 @@ class RepoScanRepository(
     }
 
     /**
-     * 异步 GZIP 压缩持久化完整结果树 + Room 索引元数据，自动清理超出上限的旧快照文件
+     * 持久化影视源（REPO_SCAN）扫描快照（含中途停止的部分结果）
      */
     suspend fun saveScanOutput(output: MultiThreadProbeEngine.PipelineOutput): Long = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -114,12 +133,19 @@ class RepoScanRepository(
             exportedConfig = output.exportedConfig,
             statistics = output.statistics
         )
-        val rawBytes = snapshotJson.encodeToString(payload).toByteArray(Charsets.UTF_8)
-        GZIPOutputStream(targetFile.outputStream().buffered()).use { gzip ->
-            gzip.write(rawBytes)
+        writeGzipJson(targetFile, snapshotJson.encodeToString(payload))
+
+        if (output.discoveredLiveUrls.isNotEmpty()) {
+            val mergedLives = (output.discoveredLiveUrls + discoveredLiveUrlsFlow.first())
+                .distinct()
+                .take(30)
+            appContext.dataStore.edit { prefs ->
+                prefs[KEY_DISCOVERED_LIVES] = snapshotJson.encodeToString(mergedLives)
+            }
         }
 
         val entity = ScanHistoryEntity(
+            recordType = ScanHistoryEntity.TYPE_REPO,
             timestamp = now,
             durationMs = output.durationMs,
             topLevelTotal = output.statistics.topLevelTotal,
@@ -129,30 +155,67 @@ class RepoScanRepository(
             availableMultis = output.statistics.availableMultis,
             exportableUniqueCount = output.statistics.exportableUniqueCount,
             avgLatencyMs = output.statistics.avgLatencyMs,
+            cancelled = output.cancelled,
             snapshotFileName = fileName
         )
         val id = historyDao.insert(entity)
-
-        // 自动淘汰超过 20 条的历史快照，连同磁盘 GZIP 文件一并回收
-        val overflows = historyDao.getOverflowRecords(MAX_HISTORY_KEEP)
-        overflows.forEach { old ->
-            File(snapshotsDir, old.snapshotFileName).delete()
-            historyDao.deleteById(old.id)
-        }
+        pruneOverflowRecords()
         id
     }
 
+    /**
+     * 持久化直播源（LIVE_SCAN）扫描快照
+     */
+    suspend fun saveLiveSnapshot(snapshot: LiveScanSnapshot, cancelled: Boolean = false): Long =
+        withContext(Dispatchers.IO) {
+            val now = snapshot.timestamp
+            val fileName = "live_${now}.json.gz"
+            val targetFile = File(snapshotsDir, fileName)
+
+            writeGzipJson(targetFile, snapshotJson.encodeToString(snapshot))
+
+            val entity = ScanHistoryEntity(
+                recordType = ScanHistoryEntity.TYPE_LIVE,
+                timestamp = now,
+                durationMs = snapshot.durationMs,
+                topLevelTotal = snapshot.groups.size,
+                totalNodesScanned = snapshot.probedCount,
+                availableTotal = snapshot.availableCount,
+                listsOk = snapshot.listsOk,
+                listsTotal = snapshot.listsTotal,
+                cctvAvailable = snapshot.cctvAvailableCount,
+                cancelled = cancelled || snapshot.incompleteCount > 0,
+                snapshotFileName = fileName
+            )
+            val id = historyDao.insert(entity)
+            pruneOverflowRecords()
+            id
+        }
+
     suspend fun loadLatestSnapshot(): Pair<ScanHistoryEntity, PersistedSnapshot>? = withContext(Dispatchers.IO) {
-        val latest = historyDao.getLatest() ?: return@withContext null
-        val snap = readSnapshotFile(latest.snapshotFileName) ?: return@withContext null
+        val latest = historyDao.getLatestByType(ScanHistoryEntity.TYPE_REPO) ?: return@withContext null
+        val snap = readSnapshotFile<PersistedSnapshot>(latest.snapshotFileName) ?: return@withContext null
+        latest to snap
+    }
+
+    suspend fun loadLatestLiveSnapshot(): Pair<ScanHistoryEntity, LiveScanSnapshot>? = withContext(Dispatchers.IO) {
+        val latest = historyDao.getLatestByType(ScanHistoryEntity.TYPE_LIVE) ?: return@withContext null
+        val snap = readSnapshotFile<LiveScanSnapshot>(latest.snapshotFileName) ?: return@withContext null
         latest to snap
     }
 
     suspend fun loadSnapshotById(id: Long): Pair<ScanHistoryEntity, PersistedSnapshot>? = withContext(Dispatchers.IO) {
         val entity = historyDao.getById(id) ?: return@withContext null
-        val snap = readSnapshotFile(entity.snapshotFileName) ?: return@withContext null
+        val snap = readSnapshotFile<PersistedSnapshot>(entity.snapshotFileName) ?: return@withContext null
         entity to snap
     }
+
+    suspend fun loadLiveSnapshotById(id: Long): Pair<ScanHistoryEntity, LiveScanSnapshot>? =
+        withContext(Dispatchers.IO) {
+            val entity = historyDao.getById(id) ?: return@withContext null
+            val snap = readSnapshotFile<LiveScanSnapshot>(entity.snapshotFileName) ?: return@withContext null
+            entity to snap
+        }
 
     suspend fun deleteHistoryById(id: Long) = withContext(Dispatchers.IO) {
         val entity = historyDao.getById(id)
@@ -162,18 +225,38 @@ class RepoScanRepository(
         }
     }
 
+    suspend fun clearAllHistory() = withContext(Dispatchers.IO) {
+        snapshotsDir.listFiles()?.forEach { it.delete() }
+        historyDao.deleteAll()
+    }
+
     fun formatExportConfigJson(config: ExportedUrlsConfig): String {
         return prettyExportJson.encodeToString(config)
     }
 
-    private fun readSnapshotFile(fileName: String): PersistedSnapshot? {
+    private suspend fun pruneOverflowRecords() {
+        val overflows = historyDao.getOverflowRecords(MAX_HISTORY_KEEP)
+        overflows.forEach { old ->
+            File(snapshotsDir, old.snapshotFileName).delete()
+            historyDao.deleteById(old.id)
+        }
+    }
+
+    private fun writeGzipJson(file: File, jsonText: String) {
+        val rawBytes = jsonText.toByteArray(Charsets.UTF_8)
+        GZIPOutputStream(file.outputStream().buffered()).use { gzip ->
+            gzip.write(rawBytes)
+        }
+    }
+
+    private inline fun <reified T> readSnapshotFile(fileName: String): T? {
         val file = File(snapshotsDir, fileName)
         if (!file.exists()) return null
         return runCatching {
             val jsonText = GZIPInputStream(file.inputStream().buffered()).bufferedReader(Charsets.UTF_8).use {
                 it.readText()
             }
-            snapshotJson.decodeFromString<PersistedSnapshot>(jsonText)
+            snapshotJson.decodeFromString<T>(jsonText)
         }.getOrNull()
     }
 }

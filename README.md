@@ -1,45 +1,53 @@
-# 影视仓接口助手（原生正式版 Android 工程）
+# 影视仓接口助手 V3.0（纯原生正式版 Android 工程）
 
-本项目是将原单文件 WebView 套壳实现（`index.html` + `window.YscAndroid` JSBridge）彻底重构而成的 **100% 纯原生 Android 正式版工程**（Kotlin + Jetpack Compose Material 3 + 多线程池并发架构 + OkHttp + Room + WorkManager）。
+本项目是将原单文件 WebView 套壳实现彻底重构并完整同步 **V3.0 全量特性**而成的 **100% 纯原生 Android 正式版工程**（Kotlin + Jetpack Compose Material 3 + 多线程池并发架构 + OkHttp + Room + WorkManager）。
 
 * **完整安全与架构深度审计白皮书**：请参阅 [`docs/AUDIT_AND_ARCHITECTURE_REPORT.md`](docs/AUDIT_AND_ARCHITECTURE_REPORT.md)
-* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v2.0.0-release.apk`（仅约 1.6 MB，Android 8.0+ 即装即用）
+* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v3.0.0-release.apk`（仅约 1.7 MB，Android 8.0+ 即装即用，支持直接覆盖升级 `v2.0.0`）
 
 ---
 
-## 一、核心工程特性
+## 一、V3.0 重磅新增特性（100% 原生移植与增强）
 
-1. **零 WebView 纯原生架构**
-   - 移除全部 HTML/CSS/JS 与 `evaluateJavascript` 跨桥通信开销；
-   - 采用 **Jetpack Compose + Material 3** 构建自适应深浅色 UI，列表使用扁平化可视窗口 `LazyColumn` 虚拟渲染，支持千级节点丝滑展开/折叠与 180ms 防抖筛选。
+1. **全新「📺 直播源」多线程真流检测与智能优选模块（`com.ysc.helper.live`）**
+   - **M3U + 影视仓 `#genre#` TXT 双格式全兼容**：并发拉取内置公开 IPTV 仓库、用户粘贴的订阅链接以及影视单仓内嵌 `lives` 链接（自动拆分 `#` 多备用源与 `$备注`）；
+   - **8 大标准频道分组与同台归一化**：自动归类 `央视频道`、`卫视频道`、`港澳台频道`、`影视频道`、`少儿动漫`、`体育纪实`、`地方频道`、`其他频道`，并将 `CCTV1高清` / `CCTV-1 综合` 归一化为标准 `CCTV-1`；
+   - **真流协议深度实测（非仅看 HTTP 200）**：流式采样前 48KB 立即主动断流（绝不挂死在无限直播流），识别 HLS Master（提取 `BANDWIDTH` 与 `RESOLUTION` 并校验子流）、HLS Media（抽检首个分片测算真实吞吐码率）、HTTP-FLV（`FLV` 魔数头）、MPEG-TS（`0x47` 同步包）与 fMP4，精准拦截返回 200 的防盗链 HTML 网页；
+   - **「选择最优」(`toggleBest`) 与「全组优选」**：每个分组支持全选复选框与一键 **「选择最优」**（同一标准频道仅保留 1 条码率最高、首包延迟 TTFB 最低的可用源）；
+   - **双格式一键导出**：底部常驻已选计数栏，支持系统 SAF 导出标准 `.m3u` 文件、一键复制 M3U 文本或影视仓 `#genre#` TXT 文本。
 
-2. **四层物理隔离多线程引擎（`ThreadPoolManager` + `MultiThreadProbeEngine`）**
-   - `scrapeExecutor`（6~12 线程）：专职并发抓取聚合页 HTML；
-   - `probeIoExecutor`（支持 UI 动态调节 4~32 并发线程）：负责多仓递归树形调度与测速协调；
-   - `cpuParseExecutor`（绑定 CPU 核心数 `2..8` 线程）：专职执行词法注释剥离、正则提取、图片隐写 `**` Base64 提取与 CatVod `2423` AES-128-CBC 解密，彻底杜绝阻塞主线程与网络 I/O 线程；
-   - `networkDispatcherExecutor` + OkHttp `ConnectionPool`（`maxRequests=64`, `maxRequestsPerHost=6`）：复用底层 TCP/TLS 连接并支持毫秒级 TTFB 测量与一键取消断连；
-   - **无死锁全局并发信号量 + Single-Flight 去重共享**：网络令牌仅在 HTTP 传输期间持有，释放后再递归等待子仓，数学上 100% 免疫父子线程死锁；多分支遇到相同 URL 时仅发起一次网络请求并共享真实可用性与测速数据。
+2. **任务面板批量粘贴与「⚡ 仅验证输入」极速直测**
+   - 新增多行批量地址粘贴框（按行解析，自动忽略空行与 `#` 注释行，同时兼容纯 URL 与 `名称,URL` 格式）；
+   - 支持 **「仅验证输入」** 模式：跳过全网页面爬取，直接对输入地址执行多线程并发验证与递归多仓展开。
 
-3. **影视仓 / TVBox 全生态协议解码（`TvBoxPayloadParser`）**
-   - 标准明文单仓（`spider`/`sites`/`lives`/`parses`）与多仓（`storeHouse` / `urls`）；
-   - 词法状态机安全剥离 `//` 行注释、`/* ... */` 块注释及尾随逗号 `,}` / `,]`（绝不破坏字符串内的 `http://`）；
-   - 图片伪装隐写协议（PNG/JPG/BMP 二进制流末尾 `**` + Base64 配置提取）；
-   - CatVod 标准 `2423`（`$#key#$cipher+iv`）AES-128-CBC Hex 密文自动解密（兼容 13 位时间戳 IV 与 16 字节完整 IV）。
+3. **中途停止优雅保留已完成结果（Graceful Partial Retention）**
+   - 无论在「影视源」递归探测还是「直播源」视频流实测过程中点击停止，引擎均会立即中断未完成 Socket 连接，同时完整保留、排序、导出并归档已完成测速的节点与频道。
 
-4. **纵深安全防护（`UrlSecurityValidator` + `SafeSsrfDns` + `SafeRedirectInterceptor`）**
-   - 完整拦截回环（`127.0.0.0/8`, `::1`）、私网（`10/8`, `172.16/12`, `192.168/16`）、链路本地云元数据（`169.254.169.254`）、CGNAT（`100.64/10`）及 IPv4-mapped IPv6（`::ffff:192.168.1.1`），同时防御 DNS Rebinding 与 301/302 跨协议跳转；
-   - 原生支持中文域名 IDN Punycode 转换（如 `http://www.饭太硬.com/tv`）；
-   - 流式响应大小硬上限 **4 MB**，彻底免疫超大流与 Gzip 炸弹导致的 OOM；
-   - 明文 `http://` 接口与明文 `spider` JAR 插件供应链风险显式告警，并提供「严格仅 HTTPS」开关。
-
-5. **高性能本地持久化与后台巡检**
-   - **Room SQLite 索引表 + GZIP 压缩快照文件**：彻底替代原版 5MB 同步阻塞 `localStorage`，同时规避 Android SQLite `CursorWindow` 2MB 单行限制；
-   - **Android SAF 系统文件导出**（`CreateDocument`）与一键复制配置 JSON；
-   - **`BackgroundScanWorker`（WorkManager 前台服务支持）**：切入后台或锁屏依然可稳定完成巡检。
+4. **全层级速度优先排序与双类型统一历史归档**
+   - 影视源树形结果在根层及所有子仓层级递归执行 `RepoTreeSorter.orderTree`（可用排前、延迟升序），扫描完成自动聚焦「仅看可用」；
+   - 「历史」页统一归档 **影视源（蓝标）** 与 **直播源（绿标）** 快照（Room v2 + GZIP 压缩，最多保留 30 份），点击「加载」直达对应面板恢复完整现场。
 
 ---
 
-## 二、目录结构
+## 二、核心底层架构优势
+
+1. **零 WebView 纯原生 UI（Jetpack Compose + Material 3）**
+   - 四大主板块（`任务` / `影视源` / `直播源` / `历史`）全部使用扁平化可视窗口 `LazyColumn` 虚拟列表渲染，百级多仓与数百直播频道 60fps 丝滑滚动。
+
+2. **四层物理隔离多线程引擎（`ThreadPoolManager`）**
+   - `scrapeExecutor`：并发抓取聚合页面与直播源订阅列表；
+   - `probeIoExecutor`（支持 UI 动态调节 4~32 线程）：调度多仓递归与直播流并发采样；
+   - `cpuParseExecutor`：专职处理词法注释剥离、M3U/TXT 解析、图片隐写 `**` Base64 提取与 CatVod `2423` AES-128-CBC 解密；
+   - `networkDispatcherExecutor` + OkHttp 连接池：复用 TCP/TLS 握手，支持 Single-Flight 去重共享与毫秒级取消。
+
+3. **纵深安全防护（`UrlSecurityValidator` + `SafeSsrfDns` + `SafeRedirectInterceptor`）**
+   - 全链路拦截回环、私网、云元数据（`169.254.169.254`）、CGNAT 及 IPv4-mapped IPv6，防御 DNS Rebinding 与 301/302 重定向绕过；
+   - 原生支持中文域名 IDN Punycode 转换与代理前缀智能还原；
+   - 明文 `http://` 与明文 `spider` JAR 插件风险显式提示，支持「严格仅允许 HTTPS」一键加固。
+
+---
+
+## 三、目录结构
 
 ```text
 YscHelperAndroid/
@@ -48,34 +56,33 @@ YscHelperAndroid/
 ├── gradle.properties
 ├── gradle/libs.versions.toml
 └── app/
-    ├── build.gradle.kts
-    ├── proguard-rules.pro
+    ├── build.gradle.kts                              # versionCode 300 / versionName 3.0.0-native
+    ├── proguard-rules.pro                            # R8 序列化器与网络库混淆保护规则
     └── src/
         ├── main/
         │   ├── AndroidManifest.xml
         │   ├── java/com/ysc/helper/
-        │   │   ├── YscApplication.kt                 # 全局单例与线程池生命周期管理
-        │   │   ├── MainActivity.kt                   # 纯原生 Compose Activity + SAF 文件导出
-        │   │   ├── model/Models.kt                   # 强类型领域模型与单次 DFS 统计聚合
-        │   │   ├── security/UrlSecurityValidator.kt  # URL 大小写安全规范化、IDN、代理清洗、SSRF 校验
-        │   │   ├── parser/TvBoxPayloadParser.kt      # 状态机 JSON/注释/隐写(**)/AES(2423) 解码器
-        │   │   ├── network/                          # 防 DNS Rebinding 解析器、安全重定向拦截器、流式限流客户端
-        │   │   ├── engine/                           # 多线程池管理器、HTML 提取器、Single-Flight 递归探测引擎
-        │   │   ├── data/                             # Room 数据库 + DataStore + GZIP 快照仓库
+        │   │   ├── YscApplication.kt                 # 全局单例（影视探测引擎 + 直播探测引擎 + 线程池）
+        │   │   ├── MainActivity.kt                   # 原生 Compose Activity + JSON/M3U 双 SAF 导出
+        │   │   ├── model/Models.kt                   # V3.0 领域模型、递归速度排序器与直播快照模型
+        │   │   ├── live/                             # V3.0 直播源子系统（种子库、M3U/TXT解析优选、真流采样引擎）
+        │   │   ├── security/UrlSecurityValidator.kt  # URL 规范化、IDN、代理清洗、SSRF 防护
+        │   │   ├── parser/TvBoxPayloadParser.kt      # JSON/注释/隐写(**)/AES(2423)/批量行与内嵌 lives 解析
+        │   │   ├── network/                          # 防 DNS Rebinding、安全重定向与 48KB 直播流前缀采样器
+        │   │   ├── engine/                           # 多线程池管理器、Single-Flight 引擎与部分结果保留
+        │   │   ├── data/                             # Room v2 双类型历史数据库 + DataStore + GZIP 快照仓库
         │   │   ├── worker/BackgroundScanWorker.kt    # WorkManager 后台巡检 Worker
-        │   │   ├── viewmodel/MainViewModel.kt        # MVVM 响应式状态流与正确父子树形过滤
-        │   │   └── ui/                               # Material 3 主题、线程池实时监控面板、三大原生页面
-        │   └── res/                                  # 网络安全策略配置与主题资源
-        └── test/java/com/ysc/helper/                 # JUnit 核心安全与解析器单元测试
+        │   │   ├── viewmodel/MainViewModel.kt        # V3.0 四板块统一响应式状态管理
+        │   │   └── ui/                               # 任务页、影视源页、全新直播源页、双类型历史页
+        │   └── res/
+        └── test/java/com/ysc/helper/                 # 17 项核心安全、协议解密、直播流解析与优选单元测试
 ```
 
 ---
 
-## 三、构建与运行方式
+## 四、构建与测试
 
-1. 使用 **Android Studio Ladybug (2024.2.1)** 或更高版本直接打开 `YscHelperAndroid` 目录（JDK 17，Android SDK 35）。
-2. Gradle Sync 完成后可直接运行于真机/模拟器（`minSdk 26` / Android 8.0+），或执行命令行构建：
-   ```bash
-   ./gradlew :app:testDebugUnitTest
-   ./gradlew :app:assembleRelease
-   ```
+```bash
+./gradlew :app:testDebugUnitTest
+./gradlew :app:assembleRelease
+```

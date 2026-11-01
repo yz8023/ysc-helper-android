@@ -32,7 +32,8 @@ object TvBoxPayloadParser {
         val name: String,
         val siteCount: Int,
         val hasCleartextSpiderJar: Boolean,
-        val subEntries: List<SeedLine>
+        val subEntries: List<SeedLine>,
+        val liveUrls: List<String> = emptyList()
     )
 
     /**
@@ -154,14 +155,55 @@ object TvBoxPayloadParser {
         val spiderVal = obj["spider"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }.orEmpty()
         val hasCleartextSpider = spiderVal.trim().startsWith("http://", ignoreCase = true)
 
+        val extractedLives = mutableListOf<String>()
+        (obj["lives"] as? JsonArray)?.forEach { liveEl ->
+            val liveObj = liveEl as? JsonObject ?: return@forEach
+            liveObj["url"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+                ?.takeIf { it.startsWith("http", ignoreCase = true) }
+                ?.let(extractedLives::add)
+            (liveObj["channels"] as? JsonArray)?.forEach { chEl ->
+                val chObj = chEl as? JsonObject ?: return@forEach
+                (chObj["urls"] as? JsonArray)?.forEach { uEl ->
+                    runCatching { uEl.jsonPrimitive.content }.getOrNull()
+                        ?.substringBefore('$')
+                        ?.takeIf { it.startsWith("http", ignoreCase = true) }
+                        ?.let(extractedLives::add)
+                }
+            }
+        }
+
         return ParsedRepoPayload(
             kind = kind,
             format = format,
             name = repoName,
             siteCount = sitesCount,
             hasCleartextSpiderJar = hasCleartextSpider,
-            subEntries = subList
+            subEntries = subList,
+            liveUrls = extractedLives.distinct()
         )
+    }
+
+    /**
+     * V3.0 多行粘贴输入解析（对应 V3.0 readInputLines）：
+     * 按行切分，自动忽略空行与 '#' 注释行，同时兼容纯 URL 或「名称,URL」「名称 URL」写法。
+     */
+    fun parseBatchInputLines(rawText: String): List<SeedLine> {
+        if (rawText.isBlank()) return emptyList()
+        val out = ArrayList<SeedLine>()
+        for (rawLine in rawText.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val httpIdx = trimmed.indexOf("http://", ignoreCase = true)
+                .takeIf { it >= 0 } ?: trimmed.indexOf("https://", ignoreCase = true)
+            if (httpIdx > 0) {
+                val namePart = trimmed.substring(0, httpIdx).trim(' ', ',', '，', '\t', ':', '：', '-')
+                val urlPart = trimmed.substring(httpIdx).trim()
+                out.add(SeedLine(name = namePart, url = urlPart, isCustom = true))
+            } else {
+                out.add(SeedLine(name = "", url = trimmed, isCustom = true))
+            }
+        }
+        return out
     }
 
     /**

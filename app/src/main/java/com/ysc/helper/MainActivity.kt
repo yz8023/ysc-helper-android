@@ -16,7 +16,7 @@ import com.ysc.helper.ui.theme.YscHelperTheme
 import com.ysc.helper.viewmodel.MainViewModel
 
 /**
- * 纯原生 Jetpack Compose 主入口 Activity（零 WebView、零 JSBridge）
+ * 纯原生 Jetpack Compose 主入口 Activity（V3.0 正式版：零 WebView、零 JSBridge）
  */
 class MainActivity : ComponentActivity() {
 
@@ -36,10 +36,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val saveM3uLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("audio/x-mpegurl")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportM3uToUri(targetUri)
+                    }
+                }
+
                 MainScreen(
                     viewModel = mainViewModel,
                     onRequestCreateDocument = {
-                        saveJsonLauncher.launch("ysc_config.json")
+                        saveJsonLauncher.launch("ysc_config_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateM3uDocument = {
+                        saveM3uLauncher.launch("ysc_live_${System.currentTimeMillis() / 1000}.m3u")
                     },
                     onCopyToClipboard = { label, text ->
                         copyTextToClipboard(label, text)

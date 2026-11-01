@@ -15,6 +15,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
@@ -32,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,18 +53,22 @@ import com.ysc.helper.model.ScanStage
 import com.ysc.helper.model.SeedLine
 import com.ysc.helper.model.ThreadPoolTelemetry
 import com.ysc.helper.ui.components.ThreadPoolMonitorCard
+import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.StatusBadRed
 import kotlin.math.roundToInt
 
 @Composable
 fun TaskScreen(
     isRunning: Boolean,
+    isLiveRunning: Boolean,
     progress: ScanProgress,
+    batchInputText: String,
     telemetry: ThreadPoolTelemetry,
     settings: ProbeSettings,
     customSeeds: List<SeedLine>,
+    onBatchInputChange: (String) -> Unit,
     onStartFullScan: () -> Unit,
-    onStartCustomOnlyScan: () -> Unit,
+    onStartGivenInputScan: () -> Unit,
     onCancelScan: () -> Unit,
     onUpdateSettings: (ProbeSettings) -> Unit,
     onAddCustomSeed: (name: String, url: String, probeNow: Boolean) -> Unit,
@@ -68,6 +76,7 @@ fun TaskScreen(
 ) {
     var customName by rememberSaveable { mutableStateOf("") }
     var customUrl by rememberSaveable { mutableStateOf("") }
+    val anyBusy = isRunning || isLiveRunning
 
     Column(
         modifier = Modifier
@@ -76,7 +85,7 @@ fun TaskScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. 主任务控制面板
+        // 1. V3.0 全网主任务控制面板（支持中途停止并保留已完成结果）
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -86,6 +95,7 @@ fun TaskScreen(
                 if (!isRunning) {
                     Button(
                         onClick = onStartFullScan,
+                        enabled = !isLiveRunning,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp),
@@ -93,7 +103,7 @@ fun TaskScreen(
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("全网搜寻与多线程极速验证", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("开始全网扫描验证", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     }
                 } else {
                     Button(
@@ -106,7 +116,7 @@ fun TaskScreen(
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("立即停止多线程任务", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("停止本次扫描（保留已完成结果）", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     }
                 }
 
@@ -154,7 +164,7 @@ fun TaskScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "原生多线程引擎直接基于 OkHttp 连接池 + CPU 解析池并发探测，支持单仓/多仓递归展开、图片隐写(**)、AES 加密($#)解码与 Single-Flight 智能去重。",
+                    text = "自动多线程抓源并递归展开多仓、解码 Base64 / 图片隐写(**) / AES($#)，结果自动按实测速度由快到慢排序。中途停止亦可保留已测结果。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f)
@@ -162,10 +172,74 @@ fun TaskScreen(
             }
         }
 
-        // 2. 多线程池实时监控卡片
+        // 2. V3.0 新增：手动批量粘贴验证面板（「⚡ 仅验证输入」scanGiven 模式）
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "手动粘贴批量验证",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (batchInputText.isNotEmpty() && !anyBusy) {
+                        TextButton(onClick = { onBatchInputChange("") }) {
+                            Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text("清空", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = batchInputText,
+                    onValueChange = onBatchInputChange,
+                    placeholder = {
+                        Text(
+                            "粘贴线路地址，一行一个（支持 # 注释行，兼容「名称,https://...」格式）",
+                            fontSize = 12.sp
+                        )
+                    },
+                    minLines = 3,
+                    maxLines = 6,
+                    enabled = !anyBusy,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onStartGivenInputScan,
+                    enabled = !anyBusy && (batchInputText.isNotBlank() || customSeeds.isNotEmpty()),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
+                ) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("仅验证输入（极速直测，不抓全网页面）", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // 3. 多线程池实时监控卡片
         ThreadPoolMonitorCard(telemetry = telemetry)
 
-        // 3. 多线程与安全策略配置面板
+        // 4. 多线程与安全策略配置面板
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -198,7 +272,7 @@ fun TaskScreen(
                     },
                     valueRange = 4f..32f,
                     steps = 6,
-                    enabled = !isRunning
+                    enabled = !anyBusy
                 )
 
                 Row(
@@ -213,7 +287,7 @@ fun TaskScreen(
                                 selected = settings.speedSamples == cnt,
                                 onClick = { onUpdateSettings(settings.copy(speedSamples = cnt)) },
                                 label = { Text(label, fontSize = 11.sp) },
-                                enabled = !isRunning
+                                enabled = !anyBusy
                             )
                         }
                     }
@@ -236,36 +310,24 @@ fun TaskScreen(
                     Switch(
                         checked = settings.httpsOnly,
                         onCheckedChange = { onUpdateSettings(settings.copy(httpsOnly = it)) },
-                        enabled = !isRunning
+                        enabled = !anyBusy
                     )
                 }
             }
         }
 
-        // 4. 自定义接口源管理（解决原版硬编码无法自定义测试的缺陷）
+        // 5. 常驻自定义种子库管理
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "自定义接口源 (${customSeeds.size})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    if (customSeeds.isNotEmpty() && !isRunning) {
-                        OutlinedButton(onClick = onStartCustomOnlyScan) {
-                            Text("仅验证自定义源", fontSize = 12.sp)
-                        }
-                    }
-                }
-
+                Text(
+                    text = "常驻自定义种子库 (${customSeeds.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = customName,
@@ -293,12 +355,12 @@ fun TaskScreen(
                                 customUrl = ""
                             }
                         },
-                        enabled = customUrl.isNotBlank() && !isRunning,
+                        enabled = customUrl.isNotBlank() && !anyBusy,
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("加入列表")
+                        Text("加入常驻库")
                     }
 
                     Button(
@@ -309,10 +371,10 @@ fun TaskScreen(
                                 customUrl = ""
                             }
                         },
-                        enabled = customUrl.isNotBlank() && !isRunning,
+                        enabled = customUrl.isNotBlank() && !anyBusy,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("添加并立即测速")
+                        Text("添加并测速")
                     }
                 }
 

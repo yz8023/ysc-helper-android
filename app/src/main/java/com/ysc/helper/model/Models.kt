@@ -22,11 +22,11 @@ enum class SpeedGrade(val label: String) {
 
     companion object {
         /**
-         * 修复原版 index.html L336-342 的逻辑矛盾：
-         * 只要节点 available == true，即使高延迟也分级为 SLOW（慢），绝不出现「可用 + 不可用」双重冲突徽章。
+         * 对齐 V3.0 speedOf() 规范：可用线路的速度只会是 快/中/慢，绝不出现「可用 + 不可用」冲突徽章。
          */
         fun fromLatency(available: Boolean, totalMs: Long?): SpeedGrade {
-            if (!available || totalMs == null) return UNAVAILABLE
+            if (!available) return UNAVAILABLE
+            if (totalMs == null) return SLOW
             return when {
                 totalMs < 500L -> FAST
                 totalMs < 2000L -> MEDIUM
@@ -44,13 +44,13 @@ enum class SecurityFlag(val label: String) {
 }
 
 @Serializable
-enum class PayloadFormat(val label: String) {
-    PLAIN_JSON("标准JSON"),
-    JSON_RELAXED("带注释JSON"),
-    BASE64_JSON("Base64编码"),
-    IMAGE_STEGO("图片隐写(**)"),
-    AES_HEX("AES加密($#)"),
-    UNRECOGNIZED("未知格式")
+enum class PayloadFormat(val label: String, val badgeNote: String) {
+    PLAIN_JSON("标准JSON", ""),
+    JSON_RELAXED("带注释JSON", "注释清洗"),
+    BASE64_JSON("Base64编码", "Base64解码"),
+    IMAGE_STEGO("图片隐写(**)", "图片隐写解码"),
+    AES_HEX("AES加密($#)", "AES解密"),
+    UNRECOGNIZED("未知格式", "")
 }
 
 @Serializable
@@ -74,15 +74,45 @@ data class RepoNode(
     val sizeKb: Double? = null,
     val speedKbps: Double? = null,
     val siteCount: Int = 0,
+    val declaredChildCount: Int = 0,
     val payloadFormat: PayloadFormat = PayloadFormat.UNRECOGNIZED,
     val securityFlags: Set<SecurityFlag> = emptySet(),
     val isSharedRef: Boolean = false,
     val depth: Int = 0,
+    val note: String = "",
     val error: String = "",
     val children: List<RepoNode> = emptyList()
 ) {
     val availableChildCount: Int
         get() = children.count { it.available }
+}
+
+/**
+ * V3.0 速度优先递归树排序（对应原版 V3.0 cmpSpeed + orderTree）：
+ * 可用节点排在前面，同可用性下按响应总耗时 totalMs 升序排列，对所有多仓子树递归生效。
+ */
+object RepoTreeSorter {
+    private val comparator = Comparator<RepoNode> { a, b ->
+        if (a.available != b.available) {
+            if (a.available) -1 else 1
+        } else {
+            val ta = a.totalMs ?: Long.MAX_VALUE
+            val tb = b.totalMs ?: Long.MAX_VALUE
+            ta.compareTo(tb)
+        }
+    }
+
+    fun orderTree(nodes: List<RepoNode>): List<RepoNode> {
+        return nodes
+            .map { node ->
+                if (node.children.isNotEmpty()) {
+                    node.copy(children = orderTree(node.children))
+                } else {
+                    node
+                }
+            }
+            .sortedWith(comparator)
+    }
 }
 
 @Serializable
@@ -108,9 +138,6 @@ data class ScanStatistics(
     val cleartextHttpCount: Int = 0
 ) {
     companion object {
-        /**
-         * 单次深度优先遍历完成全部指标聚合（消除原版 stats() 重复遍历 4 次数组的冗余开销）
-         */
         fun compute(roots: List<RepoNode>, exportedCount: Int): ScanStatistics {
             var totalNodes = 0
             var availTotal = 0
@@ -152,13 +179,59 @@ data class ScanStatistics(
     }
 }
 
+/* ==================== V3.0 新增：直播源（IPTV）领域模型 ==================== */
+
+@Serializable
+data class LiveChannelItem(
+    val id: String,
+    val name: String,
+    val canonicalKey: String,
+    val url: String,
+    val groupName: String,
+    val ok: Boolean = false,
+    val quality: String = "",
+    val bitrateKbps: Int = 0,
+    val ttfbMs: Long = 0L,
+    val isHttps: Boolean = false,
+    val note: String = ""
+)
+
+@Serializable
+data class LiveChannelGroup(
+    val name: String,
+    val okCount: Int,
+    val items: List<LiveChannelItem>
+)
+
+@Serializable
+data class LiveScanSnapshot(
+    val timestamp: Long = 0L,
+    val durationMs: Long = 0L,
+    val rawCandidateCount: Int = 0,
+    val probedCount: Int = 0,
+    val availableCount: Int = 0,
+    val cctvAvailableCount: Int = 0,
+    val listsOk: Int = 0,
+    val listsTotal: Int = 0,
+    val incompleteCount: Int = 0,
+    val groups: List<LiveChannelGroup> = emptyList()
+)
+
+@Serializable
+enum class HistoryRecordType {
+    REPO_SCAN,
+    LIVE_SCAN
+}
+
 enum class ScanStage(val title: String) {
     IDLE("就绪"),
     SCRAPING("多线程搜集聚合页线路"),
     PROBING("多线程深度解析与并发测速"),
-    EXPORTING("去重清洗与生成配置"),
+    LIVE_FETCHING("并发拉取直播源订阅列表"),
+    LIVE_PROBING("多线程实测频道流可用性与码率"),
+    EXPORTING("去重排序与生成配置"),
     COMPLETED("验证完成"),
-    CANCELLED("已取消"),
+    CANCELLED("已停止（已保留完成结果）"),
     FAILED("执行失败")
 }
 

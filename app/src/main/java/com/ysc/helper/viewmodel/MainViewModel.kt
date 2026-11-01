@@ -6,17 +6,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ysc.helper.YscApplication
 import com.ysc.helper.data.local.ScanHistoryEntity
+import com.ysc.helper.live.LivePlaylistParser
 import com.ysc.helper.model.ExportedUrlsConfig
 import com.ysc.helper.model.FilterState
+import com.ysc.helper.model.LiveChannelGroup
+import com.ysc.helper.model.LiveScanSnapshot
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
+import com.ysc.helper.model.RepoTreeSorter
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SeedLine
 import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.model.ThreadPoolTelemetry
+import com.ysc.helper.parser.TvBoxPayloadParser
 import com.ysc.helper.security.UrlSecurityValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +36,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -40,7 +46,8 @@ import java.util.Locale
 
 enum class AppTab(val title: String) {
     TASK("任务"),
-    RESULT("结果"),
+    VOD_RESULT("影视源"),
+    LIVE("直播源"),
     HISTORY("历史")
 }
 
@@ -56,17 +63,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val yscApp = application as YscApplication
     private val repository = yscApp.repository
     private val probeEngine = yscApp.probeEngine
+    private val liveProbeEngine = yscApp.liveProbeEngine
     private val threadPoolManager = yscApp.threadPoolManager
     private val httpClient = yscApp.probeHttpClient
 
     private val _activeTab = MutableStateFlow(AppTab.TASK)
     val activeTab: StateFlow<AppTab> = _activeTab.asStateFlow()
 
+    // ==================== 影视源（VOD）任务与状态 ====================
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
     private val _progress = MutableStateFlow(ScanProgress())
     val progress: StateFlow<ScanProgress> = _progress.asStateFlow()
+
+    private val _batchInputText = MutableStateFlow("")
+    val batchInputText: StateFlow<String> = _batchInputText.asStateFlow()
 
     private val _telemetry = MutableStateFlow(ThreadPoolTelemetry())
     val telemetry: StateFlow<ThreadPoolTelemetry> = _telemetry.asStateFlow()
@@ -80,11 +92,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statistics = MutableStateFlow(ScanStatistics())
     val statistics: StateFlow<ScanStatistics> = _statistics.asStateFlow()
 
-    private val _filterState = MutableStateFlow(FilterState())
+    private val _filterState = MutableStateFlow(FilterState(availableOnly = true))
     val filterState: StateFlow<FilterState> = _filterState.asStateFlow()
 
     private val _expandedNodeIds = MutableStateFlow<Set<String>>(emptySet())
     val expandedNodeIds: StateFlow<Set<String>> = _expandedNodeIds.asStateFlow()
+
+    // ==================== 直播源（IPTV V3.0）任务与状态 ====================
+    private val _isLiveRunning = MutableStateFlow(false)
+    val isLiveRunning: StateFlow<Boolean> = _isLiveRunning.asStateFlow()
+
+    private val _liveProgress = MutableStateFlow(ScanProgress())
+    val liveProgress: StateFlow<ScanProgress> = _liveProgress.asStateFlow()
+
+    private val _liveSnapshot = MutableStateFlow<LiveScanSnapshot?>(null)
+    val liveSnapshot: StateFlow<LiveScanSnapshot?> = _liveSnapshot.asStateFlow()
+
+    private val _expandedLiveGroups = MutableStateFlow<Set<String>>(emptySet())
+    val expandedLiveGroups: StateFlow<Set<String>> = _expandedLiveGroups.asStateFlow()
+
+    private val _selectedLiveUrls = MutableStateFlow<Set<String>>(emptySet())
+    val selectedLiveUrls: StateFlow<Set<String>> = _selectedLiveUrls.asStateFlow()
+
+    private val _bestActiveGroups = MutableStateFlow<Set<String>>(emptySet())
+    val bestActiveGroups: StateFlow<Set<String>> = _bestActiveGroups.asStateFlow()
+
+    private val _liveKeyword = MutableStateFlow("")
+    val liveKeyword: StateFlow<String> = _liveKeyword.asStateFlow()
+
+    private val _liveOnlyAvailable = MutableStateFlow(false)
+    val liveOnlyAvailable: StateFlow<Boolean> = _liveOnlyAvailable.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
@@ -107,10 +144,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
-    /**
-     * 带 180ms 输入防抖（Debounce）与后台 CPU 线程计算的树形过滤器：
-     * 彻底修复原版 index.html L653-662 父多仓被隐藏后内部匹配子仓全部消失、计数与显示不一致的严重缺陷！
-     */
     val filteredTree: StateFlow<FilteredTreeData> = combine(
         _roots,
         _filterState.debounce { f -> if (f.keyword.isEmpty()) 0L else 180L }
@@ -125,18 +158,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     private var activeScanJob: Job? = null
+    private var activeLiveJob: Job? = null
     private var telemetryJob: Job? = null
 
     init {
-        // 启动时仅异步恢复一次最近快照（修复原版 DOMContentLoaded + readyState 双重渲染 Bug）
         viewModelScope.launch {
-            val restored = repository.loadLatestSnapshot()
-            if (restored != null) {
-                val (_, snap) = restored
-                _roots.value = snap.roots
+            _batchInputText.value = repository.batchInputTextFlow.first()
+
+            val restoredVod = repository.loadLatestSnapshot()
+            if (restoredVod != null) {
+                val (_, snap) = restoredVod
+                _roots.value = RepoTreeSorter.orderTree(snap.roots)
                 _exportedConfig.value = snap.exportedConfig
                 _statistics.value = snap.statistics
             }
+
+            val restoredLive = repository.loadLatestLiveSnapshot()
+            if (restoredLive != null) {
+                val (_, liveSnap) = restoredLive
+                _liveSnapshot.value = liveSnap
+                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+            }
+
             refreshTelemetryOnce()
         }
     }
@@ -145,6 +188,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeTab.value = tab
     }
 
+    fun updateBatchInputText(text: String) {
+        _batchInputText.value = text
+        viewModelScope.launch {
+            repository.saveBatchInputText(text)
+        }
+    }
+
+    // ==================== 影视源筛选与树交互 ====================
     fun updateKeyword(keyword: String) {
         _filterState.value = _filterState.value.copy(keyword = keyword)
     }
@@ -202,7 +253,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.addCustomSeed(seed)
             emitToast("已添加自定义线路")
             if (probeImmediately) {
-                startScan(onlyCustomSeeds = true)
+                runVodPipeline(
+                    seeds = listOf(seed) + customSeeds.value,
+                    includeBuiltIn = false,
+                    scrapeWeb = false
+                )
             }
         }
     }
@@ -215,21 +270,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 启动原生多线程搜寻 + 深度展开 + 并发测速流水线
+     * V3.0 全网扫描验证（合并内置种子 + 聚合网页爬取 + 批量粘贴框地址 + 自定义源）
      */
-    fun startScan(onlyCustomSeeds: Boolean = false) {
-        if (_isRunning.value) {
-            emitToast("多线程任务正在运行中...")
+    fun startFullScan() {
+        val batchSeeds = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
+        runVodPipeline(
+            seeds = batchSeeds + customSeeds.value,
+            includeBuiltIn = true,
+            scrapeWeb = true
+        )
+    }
+
+    /**
+     * V3.0「⚡ 仅验证输入」（对应原版 startGivenScan / scanGiven）：
+     * 仅对多行粘贴框及自定义列表中的地址进行快速多线程验证与递归多仓展开，不抓全网页面。
+     */
+    fun startGivenInputScan() {
+        val batchSeeds = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
+        val combined = batchSeeds + customSeeds.value
+        if (combined.isEmpty()) {
+            emitToast("请先粘贴至少一条接口地址（一行一个）")
+            return
+        }
+        runVodPipeline(
+            seeds = combined,
+            includeBuiltIn = false,
+            scrapeWeb = false
+        )
+    }
+
+    private fun runVodPipeline(
+        seeds: List<SeedLine>,
+        includeBuiltIn: Boolean,
+        scrapeWeb: Boolean
+    ) {
+        if (_isRunning.value || _isLiveRunning.value) {
+            emitToast("当前已有检测任务正在运行")
             return
         }
 
         val currentSettings = settings.value
-        val seeds = customSeeds.value
-        if (onlyCustomSeeds && seeds.isEmpty()) {
-            emitToast("请先添加至少一条自定义接口地址")
-            return
-        }
-
         yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
         _isRunning.value = true
         _activeTab.value = AppTab.TASK
@@ -239,71 +319,304 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val output = probeEngine.executeFullScan(
                     customSeeds = seeds,
-                    includeBuiltInSeeds = !onlyCustomSeeds,
-                    scrapeAggregators = !onlyCustomSeeds,
+                    includeBuiltInSeeds = includeBuiltIn,
+                    scrapeAggregators = scrapeWeb,
                     settings = currentSettings,
                     onProgress = { prog ->
                         _progress.value = prog
                     }
                 )
 
-                _roots.value = output.roots
-                _exportedConfig.value = output.exportedConfig
-                _statistics.value = output.statistics
+                if (output.roots.isNotEmpty()) {
+                    _roots.value = output.roots
+                    _exportedConfig.value = output.exportedConfig
+                    _statistics.value = output.statistics
+                    // V3.0 特性：每次扫描完成后自动默认切回「可用」筛选，随后保留用户手动切换状态
+                    _filterState.value = FilterState(availableOnly = true)
+                    repository.saveScanOutput(output)
+                    _activeTab.value = AppTab.VOD_RESULT
+                }
 
-                repository.saveScanOutput(output)
-                _activeTab.value = AppTab.RESULT
-                emitToast(
-                    "验证完成：共扫描 ${output.statistics.totalNodesScanned} 节点，" +
-                        "导出 ${output.statistics.exportableUniqueCount} 条去重可用单仓"
-                )
+                if (output.cancelled) {
+                    emitToast(
+                        if (output.roots.isNotEmpty()) {
+                            "已停止，保留已完成结果（可用 ${output.statistics.availableTotal} 条）"
+                        } else {
+                            "已停止本次扫描"
+                        }
+                    )
+                } else {
+                    emitToast(
+                        "验证完成：扫描 ${output.statistics.totalNodesScanned} 节点，" +
+                            "导出 ${output.statistics.exportableUniqueCount} 条极速可用源"
+                    )
+                }
             } catch (_: CancellationException) {
                 httpClient.cancelAllCalls()
-                _progress.value = _progress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止所有工作线程与网络连接")
-                emitToast("已取消当前检测任务")
+                _progress.value = _progress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
+                emitToast("已停止本次扫描")
             } catch (e: Exception) {
-                _progress.value = _progress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "未知异常")
+                _progress.value = _progress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
                 emitToast("执行出错：${e.message ?: e.javaClass.simpleName}")
             } finally {
                 _isRunning.value = false
-                stopTelemetryTicker()
+                stopTelemetryTickerIfIdle()
                 refreshTelemetryOnce()
             }
         }
     }
 
-    /**
-     * 一键即时取消任务（立即中断所有协程与底层正在握手的 OkHttp Socket）
-     */
     fun cancelScan() {
         if (!_isRunning.value) return
         httpClient.cancelAllCalls()
         activeScanJob?.cancel()
     }
 
-    fun restoreHistory(id: Long) {
-        viewModelScope.launch {
-            val pair = repository.loadSnapshotById(id)
-            if (pair == null) {
-                emitToast("历史快照文件不存在或已损坏")
-                return@launch
+    // ==================== V3.0 直播源（IPTV）抓取、优选与导出 ====================
+    fun startLiveScan() {
+        if (_isLiveRunning.value || _isRunning.value) {
+            emitToast("当前已有检测任务正在运行")
+            return
+        }
+
+        val currentSettings = settings.value
+        yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
+        _isLiveRunning.value = true
+        startTelemetryTicker()
+
+        activeLiveJob = viewModelScope.launch {
+            try {
+                // 合并用户输入框中的 m3u/txt 链接 + 影视仓扫描发现的 lives 链接
+                val batchUrls = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
+                    .map { it.url }
+                    .filter { u ->
+                        val low = u.lowercase(Locale.ROOT)
+                        low.contains(".m3u") || low.contains(".txt") || low.contains("live") || low.contains("iptv")
+                    }
+                val discovered = repository.discoveredLiveUrlsFlow.first()
+                val extraPlaylists = (batchUrls + discovered).distinct()
+
+                val snapshot = liveProbeEngine.executeLiveScan(
+                    extraPlaylistUrls = extraPlaylists,
+                    settings = currentSettings,
+                    onProgress = { prog ->
+                        _liveProgress.value = prog
+                    }
+                )
+
+                if (snapshot.groups.isNotEmpty() || snapshot.probedCount > 0) {
+                    _liveSnapshot.value = snapshot
+                    // V3.0 特性：默认展开前 2 个频道分组（央视频道、卫视频道）
+                    _expandedLiveGroups.value = snapshot.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                    _selectedLiveUrls.value = emptySet()
+                    _bestActiveGroups.value = emptySet()
+                    repository.saveLiveSnapshot(snapshot, cancelled = snapshot.incompleteCount > 0)
+                }
+
+                if (snapshot.incompleteCount > 0) {
+                    emitToast("已停止抓取，已保留 ${snapshot.availableCount} 个可用直播频道")
+                } else {
+                    emitToast("发现 ${snapshot.availableCount} 个可用直播频道（央视 ${snapshot.cctvAvailableCount} 个）")
+                }
+            } catch (_: CancellationException) {
+                httpClient.cancelAllCalls()
+                _liveProgress.value = _liveProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止抓取")
+                emitToast("已停止直播源抓取")
+            } catch (e: Exception) {
+                _liveProgress.value = _liveProgress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
+                emitToast("直播源抓取出错：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _isLiveRunning.value = false
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
             }
-            val (_, snap) = pair
-            _roots.value = snap.roots
-            _exportedConfig.value = snap.exportedConfig
-            _statistics.value = snap.statistics
-            _activeTab.value = AppTab.RESULT
-            emitToast("已恢复历史验证结果")
+        }
+    }
+
+    fun cancelLiveScan() {
+        if (!_isLiveRunning.value) return
+        httpClient.cancelAllCalls()
+        activeLiveJob?.cancel()
+    }
+
+    fun updateLiveKeyword(q: String) {
+        _liveKeyword.value = q
+    }
+
+    fun toggleLiveOnlyAvailable() {
+        _liveOnlyAvailable.value = !_liveOnlyAvailable.value
+    }
+
+    fun toggleLiveGroupExpanded(groupName: String) {
+        val cur = _expandedLiveGroups.value
+        _expandedLiveGroups.value = if (groupName in cur) cur - groupName else cur + groupName
+    }
+
+    fun expandOrCollapseAllLiveGroups(expand: Boolean) {
+        val snap = _liveSnapshot.value ?: return
+        _expandedLiveGroups.value = if (expand) {
+            snap.groups.mapTo(LinkedHashSet()) { it.name }
+        } else {
+            emptySet()
+        }
+    }
+
+    fun toggleLiveChannelSelected(groupName: String, url: String) {
+        val cur = _selectedLiveUrls.value
+        _selectedLiveUrls.value = if (url in cur) cur - url else cur + url
+        // V3.0 交互细节：手动勾选/取消单条频道时，清除该分组「选择最优」高亮态
+        if (groupName in _bestActiveGroups.value) {
+            _bestActiveGroups.value = _bestActiveGroups.value - groupName
+        }
+    }
+
+    fun toggleLiveGroupSelectAll(group: LiveChannelGroup, selectAll: Boolean) {
+        val groupUrls = group.items.filter { it.url.isNotBlank() }.mapTo(HashSet()) { it.url }
+        val cur = _selectedLiveUrls.value
+        _selectedLiveUrls.value = if (selectAll) {
+            // 全选时优先全选所有可用源（若该组无可用源则全选全部）
+            val okUrls = group.items.filter { it.ok && it.url.isNotBlank() }.mapTo(LinkedHashSet()) { it.url }
+            cur + (if (okUrls.isNotEmpty()) okUrls else groupUrls)
+        } else {
+            cur - groupUrls
+        }
+        if (group.name in _bestActiveGroups.value) {
+            _bestActiveGroups.value = _bestActiveGroups.value - group.name
+        }
+    }
+
+    /**
+     * V3.0 标志性功能：「选择最优」(toggleBest)
+     * 同一标准频道名称（如 CCTV-1）仅勾选 1 条码率最高、延迟最低的可用源；再次点击则取消该组勾选。
+     */
+    fun toggleLiveGroupSelectBest(group: LiveChannelGroup) {
+        val groupUrls = group.items.mapTo(HashSet()) { it.url }
+        val wasBestActive = group.name in _bestActiveGroups.value
+
+        if (wasBestActive) {
+            _selectedLiveUrls.value = _selectedLiveUrls.value - groupUrls
+            _bestActiveGroups.value = _bestActiveGroups.value - group.name
+            return
+        }
+
+        val optimalUrls = LivePlaylistParser.selectOptimalUrlsForGroup(group)
+        if (optimalUrls.isEmpty()) {
+            emitToast("「${group.name}」暂无可用频道可供优选")
+            return
+        }
+        _selectedLiveUrls.value = (_selectedLiveUrls.value - groupUrls) + optimalUrls
+        _bestActiveGroups.value = _bestActiveGroups.value + group.name
+        emitToast("已为「${group.name}」智能精选 ${optimalUrls.size} 个最优不重名频道")
+    }
+
+    fun selectBestAllLiveGroups() {
+        val snap = _liveSnapshot.value ?: return
+        val newSelected = LinkedHashSet<String>()
+        val newBestGroups = LinkedHashSet<String>()
+        for (g in snap.groups) {
+            val opt = LivePlaylistParser.selectOptimalUrlsForGroup(g)
+            if (opt.isNotEmpty()) {
+                newSelected.addAll(opt)
+                newBestGroups.add(g.name)
+            }
+        }
+        _selectedLiveUrls.value = newSelected
+        _bestActiveGroups.value = newBestGroups
+        emitToast("全部分组优选完成：共精选 ${newSelected.size} 个高清低延迟频道")
+    }
+
+    fun clearLiveSelection() {
+        _selectedLiveUrls.value = emptySet()
+        _bestActiveGroups.value = emptySet()
+    }
+
+    fun getExportM3uOrNull(): String? {
+        val snap = _liveSnapshot.value ?: return null
+        val sel = _selectedLiveUrls.value
+        if (sel.isEmpty()) return null
+        return LivePlaylistParser.buildM3uPlaylist(snap.groups, sel)
+    }
+
+    fun getExportTvBoxTxtOrNull(): String? {
+        val snap = _liveSnapshot.value ?: return null
+        val sel = _selectedLiveUrls.value
+        if (sel.isEmpty()) return null
+        return LivePlaylistParser.buildTvBoxTxtPlaylist(snap.groups, sel)
+    }
+
+    fun writeExportM3uToUri(targetUri: Uri) {
+        val m3u = getExportM3uOrNull()
+        if (m3u == null) {
+            emitToast("请先勾选要导出的直播频道")
+            return
+        }
+        val count = _selectedLiveUrls.value.size
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(m3u.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开 M3U 输出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    emitToast("M3U 导出成功（共 $count 条直播源）")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    emitToast("导出失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    // ==================== V3.0 双类型统一历史归档管理 ====================
+    fun restoreHistory(entity: ScanHistoryEntity) {
+        viewModelScope.launch {
+            if (entity.recordType == ScanHistoryEntity.TYPE_LIVE) {
+                val pair = repository.loadLiveSnapshotById(entity.id)
+                if (pair == null) {
+                    emitToast("直播源快照文件不存在或已损坏")
+                    return@launch
+                }
+                val (_, liveSnap) = pair
+                _liveSnapshot.value = liveSnap
+                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                _selectedLiveUrls.value = emptySet()
+                _bestActiveGroups.value = emptySet()
+                _activeTab.value = AppTab.LIVE
+                emitToast("已恢复直播源检测记录")
+            } else {
+                val pair = repository.loadSnapshotById(entity.id)
+                if (pair == null) {
+                    emitToast("影视源快照文件不存在或已损坏")
+                    return@launch
+                }
+                val (_, snap) = pair
+                _roots.value = RepoTreeSorter.orderTree(snap.roots)
+                _exportedConfig.value = snap.exportedConfig
+                _statistics.value = snap.statistics
+                _filterState.value = FilterState(availableOnly = true)
+                _activeTab.value = AppTab.VOD_RESULT
+                emitToast("已恢复影视源验证记录")
+            }
         }
     }
 
     fun deleteHistory(id: Long) {
         viewModelScope.launch {
             repository.deleteHistoryById(id)
-            emitToast("已删除该历史归档")
+            emitToast("已删除该条历史记录")
         }
     }
 
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            repository.clearAllHistory()
+            emitToast("已清空全部历史记录")
+        }
+    }
+
+    // ==================== 影视源 JSON 导出 ====================
     fun writeExportConfigToUri(targetUri: Uri) {
         val cfg = _exportedConfig.value
         if (cfg == null || cfg.urls.isEmpty()) {
@@ -345,9 +658,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun stopTelemetryTicker() {
-        telemetryJob?.cancel()
-        telemetryJob = null
+    private fun stopTelemetryTickerIfIdle() {
+        if (!_isRunning.value && !_isLiveRunning.value) {
+            telemetryJob?.cancel()
+            telemetryJob = null
+        }
     }
 
     private fun refreshTelemetryOnce() {
@@ -383,7 +698,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         fun matchesSelf(node: RepoNode): Boolean {
             if (q.isNotEmpty()) {
-                val hay = "${node.name} ${node.url}".lowercase(Locale.ROOT)
+                val hay = "${node.name} ${node.url} ${node.note}".lowercase(Locale.ROOT)
                 if (!hay.contains(q)) return false
             }
             if (filter.kind != null && node.kind != filter.kind) return false

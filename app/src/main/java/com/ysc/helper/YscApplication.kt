@@ -5,6 +5,7 @@ import com.ysc.helper.data.local.AppDatabase
 import com.ysc.helper.data.repository.RepoScanRepository
 import com.ysc.helper.engine.MultiThreadProbeEngine
 import com.ysc.helper.engine.ThreadPoolManager
+import com.ysc.helper.live.LiveStreamProbeEngine
 import com.ysc.helper.network.ProbeHttpClient
 
 class YscApplication : Application() {
@@ -16,6 +17,9 @@ class YscApplication : Application() {
         private set
 
     lateinit var probeEngine: MultiThreadProbeEngine
+        private set
+
+    lateinit var liveProbeEngine: LiveStreamProbeEngine
         private set
 
     lateinit var repository: RepoScanRepository
@@ -32,6 +36,10 @@ class YscApplication : Application() {
             httpsOnlyProvider = { currentHttpsOnlyPolicy }
         )
         probeEngine = MultiThreadProbeEngine(
+            threadPoolManager = threadPoolManager,
+            httpClient = probeHttpClient
+        )
+        liveProbeEngine = LiveStreamProbeEngine(
             threadPoolManager = threadPoolManager,
             httpClient = probeHttpClient
         )

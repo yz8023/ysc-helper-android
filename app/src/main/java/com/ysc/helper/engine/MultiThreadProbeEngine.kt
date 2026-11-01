@@ -6,6 +6,7 @@ import com.ysc.helper.model.PayloadFormat
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
+import com.ysc.helper.model.RepoTreeSorter
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.model.ScanStatistics
@@ -15,7 +16,9 @@ import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.network.ProbeHttpClient
 import com.ysc.helper.parser.TvBoxPayloadParser
 import com.ysc.helper.security.UrlSecurityValidator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,18 +34,13 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 /**
- * 生产级多线程探测、递归展开与测速引擎：
+ * V3.0 生产级多线程探测、递归展开与测速引擎：
  *
- * 解决原版 index.html 的核心工程痛点：
- * 1. 全局有界并发控制（Semaphore）：网络令牌仅在 HTTP 下载期间持有，HTTP 返回后立即释放令牌再递归等待子仓，
- *    既彻底消除了 5 * 4^3 = 320 的嵌套并发失控，又在数学上 100% 免疫父子线程死锁！
- * 2. Single-Flight 去重共享（ConcurrentHashMap<String, CompletableDeferred>）：
- *    多个多仓并发引用同一条子仓时，全网仅发起一次真实请求，所有引用方共享真实测速与可用性结果，
- *    不再误报「fail: 重复线路（已分析）」。
- * 3. 单趟智能复用 + 可选多采样中位数测速：
- *    当采样数 samples == 1 时直接复用首轮流式抓取测得的精确 TTFB 与下载速率，消除 100% 重复网络请求！
- *    当 samples > 1 时执行真实 HTTP 200 校验采样并计算中位数耗时。
- * 4. 环路检测（ancestors 路径集合）：自动识别并阻断 A -> B -> A 循环嵌套多仓。
+ * 新增 V3.0 特性：
+ * 1. 中途停止保留已完成结果（Graceful Partial Retention）：点击「停止本次扫描」时，已完成测速的顶层与子仓节点全部保留、排序并生成可用导出配置；
+ * 2. 速度优先递归排序（RepoTreeSorter.orderTree）：所有层级均按「可用在前、延迟升序」排列；
+ * 3. 协议解码标注（note）与子仓总数标注（declaredChildCount）；
+ * 4. 顺带提取单仓内嵌的直播源（lives）订阅链接供直播源模块联动抓取。
  */
 class MultiThreadProbeEngine(
     private val threadPoolManager: ThreadPoolManager,
@@ -53,7 +51,9 @@ class MultiThreadProbeEngine(
         val roots: List<RepoNode>,
         val exportedConfig: ExportedUrlsConfig,
         val statistics: ScanStatistics,
-        val durationMs: Long
+        val discoveredLiveUrls: List<String>,
+        val durationMs: Long,
+        val cancelled: Boolean = false
     )
 
     private data class SingleFlightProbeResult(
@@ -68,6 +68,7 @@ class MultiThreadProbeEngine(
         val speedKbps: Double? = null,
         val securityFlags: Set<SecurityFlag> = emptySet(),
         val subEntries: List<SeedLine> = emptyList(),
+        val liveUrls: List<String> = emptyList(),
         val error: String = ""
     )
 
@@ -105,7 +106,6 @@ class MultiThreadProbeEngine(
             }
         }
 
-        // ==================== 阶段 1：多线程搜集聚合页与合并种子 ====================
         val mergedSeeds = LinkedHashMap<String, SeedLine>()
         fun addSeed(seed: SeedLine) {
             val valid = UrlSecurityValidator.validateAndPrepareUrl(seed.url, httpsOnly = settings.httpsOnly)
@@ -119,362 +119,420 @@ class MultiThreadProbeEngine(
             SourceSeedProvider.DEFAULT_BASE_LINES.forEach(::addSeed)
         }
 
-        if (scrapeAggregators) {
-            val pages = SourceSeedProvider.DEFAULT_AGGREGATOR_PAGES
-            val scrapeDone = AtomicInteger(0)
-            val scrapeSemaphore = Semaphore(8)
-            emitThrottled(ScanStage.SCRAPING, 0, pages.size, "启动聚合爬虫线程池...", force = true)
+        val discoveredLivesSet = ConcurrentHashMap.newKeySet<String>()
+        val partialCompletedRoots = ConcurrentHashMap<Int, RepoNode>()
+        var wasCancelled = false
 
-            val discoveredLists = supervisorScope {
-                pages.map { pageUrl ->
-                    async(threadPoolManager.scrapeDispatcher) {
-                        currentCoroutineContext().ensureActive()
-                        val extracted = scrapeSemaphore.withPermit {
-                            val resp = httpClient.fetch(
-                                rawUrl = pageUrl,
-                                connectTimeoutMs = 4000L,
-                                readTimeoutMs = 5000L,
-                                httpsOnly = settings.httpsOnly
-                            )
-                            if (resp.ok && resp.bodyBytes.isNotEmpty()) {
-                                withContext(threadPoolManager.cpuParseDispatcher) {
-                                    val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
-                                    HtmlUrlExtractor.extractCandidateUrls(html)
-                                }
-                            } else {
-                                emptyList()
-                            }
-                        }
-                        val done = scrapeDone.incrementAndGet()
-                        emitThrottled(ScanStage.SCRAPING, done, pages.size, pageUrl)
-                        extracted
-                    }
-                }.awaitAll()
-            }
+        try {
+            // ==================== 阶段 1：多线程搜集聚合页 ====================
+            if (scrapeAggregators) {
+                val pages = SourceSeedProvider.DEFAULT_AGGREGATOR_PAGES
+                val scrapeDone = AtomicInteger(0)
+                val scrapeSemaphore = Semaphore(8)
+                emitThrottled(ScanStage.SCRAPING, 0, pages.size, "启动聚合爬虫线程池...", force = true)
 
-            discoveredLists.flatten().forEach { url ->
-                addSeed(SeedLine(name = "", url = url))
-            }
-        }
-
-        val topLevelSeeds = mergedSeeds.values.toList()
-
-        // ==================== 阶段 2：全局有界并发递归探测 + Single-Flight 测速 ====================
-        val globalHttpSemaphore = Semaphore(settings.maxConcurrency)
-        val singleFlightMap = ConcurrentHashMap<String, CompletableDeferred<SingleFlightProbeResult>>()
-        val expandedMultiUrls = ConcurrentHashMap.newKeySet<String>()
-
-        val totalPlanned = AtomicInteger(topLevelSeeds.size)
-        val completedNodes = AtomicInteger(0)
-
-        emitThrottled(ScanStage.PROBING, 0, totalPlanned.get(), "分配多线程探测任务...", force = true)
-
-        suspend fun fetchAndVerifyOnce(
-            rawUrl: String,
-            normalizedKey: String
-        ): Pair<SingleFlightProbeResult, Boolean> {
-            val newDeferred = CompletableDeferred<SingleFlightProbeResult>()
-            val existing = singleFlightMap.putIfAbsent(normalizedKey, newDeferred)
-            if (existing != null) {
-                singleFlightHits.incrementAndGet()
-                return existing.await() to true
-            }
-
-            try {
-                // 关键设计：仅在真实网络 I/O 期间持有信号量令牌，绝不在递归展开子仓时占用令牌！
-                val probeResult = globalHttpSemaphore.withPermit {
-                    currentCoroutineContext().ensureActive()
-                    val first = httpClient.fetch(
-                        rawUrl = rawUrl,
-                        connectTimeoutMs = settings.connectTimeoutMs,
-                        readTimeoutMs = settings.readTimeoutMs,
-                        httpsOnly = settings.httpsOnly
-                    )
-
-                    if (!first.ok) {
-                        SingleFlightProbeResult(
-                            ok = false,
-                            ttfbMs = first.ttfbMs,
-                            totalMs = first.totalMs,
-                            error = first.error.ifBlank { "请求失败" }
-                        )
-                    } else {
-                        // 切换到 CPU 专用线程池解析 JSON / 注释 / Base64 / 图片隐写 / AES
-                        val parsed = withContext(threadPoolManager.cpuParseDispatcher) {
-                            TvBoxPayloadParser.parsePayload(first.bodyBytes)
-                        }
-
-                        if (parsed == null) {
-                            SingleFlightProbeResult(
-                                ok = false,
-                                ttfbMs = first.ttfbMs,
-                                totalMs = first.totalMs,
-                                sizeKb = first.sizeKb,
-                                error = "响应不是有效的影视仓配置(JSON/加密/隐写)"
-                            )
-                        } else if (parsed.kind == RepoKind.UNKNOWN) {
-                            SingleFlightProbeResult(
-                                ok = false,
-                                kind = RepoKind.UNKNOWN,
-                                format = parsed.format,
-                                ttfbMs = first.ttfbMs,
-                                totalMs = first.totalMs,
-                                sizeKb = first.sizeKb,
-                                error = "配置结构不可识别(非单仓/多仓)"
-                            )
-                        } else {
-                            // 若用户配置了多次测速采样（samples > 1），追加轻量真实采样求取中位数
-                            val ttfbSamples = mutableListOf<Long>()
-                            val totalSamples = mutableListOf<Long>()
-                            first.ttfbMs?.let(ttfbSamples::add)
-                            first.totalMs?.let(totalSamples::add)
-
-                            val extraSamples = (settings.speedSamples - 1).coerceIn(0, 4)
-                            repeat(extraSamples) {
-                                currentCoroutineContext().ensureActive()
-                                val sampleResp = httpClient.fetch(
-                                    rawUrl = rawUrl,
-                                    connectTimeoutMs = settings.connectTimeoutMs,
-                                    readTimeoutMs = settings.readTimeoutMs,
+                val discoveredLists = supervisorScope {
+                    pages.map { pageUrl ->
+                        async(threadPoolManager.scrapeDispatcher) {
+                            currentCoroutineContext().ensureActive()
+                            val extracted = scrapeSemaphore.withPermit {
+                                val resp = httpClient.fetch(
+                                    rawUrl = pageUrl,
+                                    connectTimeoutMs = 4000L,
+                                    readTimeoutMs = 5000L,
                                     httpsOnly = settings.httpsOnly
                                 )
-                                if (sampleResp.ok) {
-                                    sampleResp.ttfbMs?.let(ttfbSamples::add)
-                                    sampleResp.totalMs?.let(totalSamples::add)
+                                if (resp.ok && resp.bodyBytes.isNotEmpty()) {
+                                    withContext(threadPoolManager.cpuParseDispatcher) {
+                                        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+                                        HtmlUrlExtractor.extractCandidateUrls(html)
+                                    }
+                                } else {
+                                    emptyList()
                                 }
                             }
+                            val done = scrapeDone.incrementAndGet()
+                            emitThrottled(ScanStage.SCRAPING, done, pages.size, pageUrl)
+                            extracted
+                        }
+                    }.awaitAll()
+                }
 
-                            val medTtfb = medianLong(ttfbSamples)
-                            val medTotal = medianLong(totalSamples)
-                            val sizeKb = first.sizeKb ?: 0.0
-                            val speedKbps = if (medTtfb != null && medTotal != null && sizeKb > 0.0) {
-                                sizeKb / max(medTotal - medTtfb, 1L).toDouble() * 1000.0
-                            } else null
+                discoveredLists.flatten().forEach { url ->
+                    addSeed(SeedLine(name = "", url = url))
+                }
+            }
 
-                            val flags = buildSet {
-                                if (first.isHttps) add(SecurityFlag.HTTPS_SAFE) else add(SecurityFlag.CLEARTEXT_HTTP)
-                                if (parsed.hasCleartextSpiderJar) add(SecurityFlag.CLEARTEXT_SPIDER_JAR)
+            // ==================== 阶段 2：全局有界并发递归探测 ====================
+            val topLevelSeeds = mergedSeeds.values.toList()
+            val globalHttpSemaphore = Semaphore(settings.maxConcurrency)
+            val singleFlightMap = ConcurrentHashMap<String, CompletableDeferred<SingleFlightProbeResult>>()
+            val expandedMultiUrls = ConcurrentHashMap.newKeySet<String>()
+
+            val totalPlanned = AtomicInteger(topLevelSeeds.size)
+            val completedNodes = AtomicInteger(0)
+
+            emitThrottled(ScanStage.PROBING, 0, totalPlanned.get(), "分配多线程探测任务...", force = true)
+
+            suspend fun fetchAndVerifyOnce(
+                rawUrl: String,
+                normalizedKey: String
+            ): Pair<SingleFlightProbeResult, Boolean> {
+                val newDeferred = CompletableDeferred<SingleFlightProbeResult>()
+                val existing = singleFlightMap.putIfAbsent(normalizedKey, newDeferred)
+                if (existing != null) {
+                    singleFlightHits.incrementAndGet()
+                    return existing.await() to true
+                }
+
+                try {
+                    val probeResult = globalHttpSemaphore.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        val first = httpClient.fetch(
+                            rawUrl = rawUrl,
+                            connectTimeoutMs = settings.connectTimeoutMs,
+                            readTimeoutMs = settings.readTimeoutMs,
+                            httpsOnly = settings.httpsOnly
+                        )
+
+                        if (!first.ok) {
+                            SingleFlightProbeResult(
+                                ok = false,
+                                ttfbMs = first.ttfbMs,
+                                totalMs = first.totalMs,
+                                error = first.error.ifBlank { "请求失败" }
+                            )
+                        } else {
+                            val parsed = withContext(threadPoolManager.cpuParseDispatcher) {
+                                TvBoxPayloadParser.parsePayload(first.bodyBytes)
                             }
 
-                            SingleFlightProbeResult(
-                                ok = true,
-                                kind = parsed.kind,
-                                format = parsed.format,
-                                detectedName = parsed.name,
-                                siteCount = parsed.siteCount,
-                                ttfbMs = medTtfb,
-                                totalMs = medTotal,
-                                sizeKb = first.sizeKb,
-                                speedKbps = speedKbps,
-                                securityFlags = flags,
-                                subEntries = parsed.subEntries
-                            )
+                            if (parsed == null) {
+                                SingleFlightProbeResult(
+                                    ok = false,
+                                    ttfbMs = first.ttfbMs,
+                                    totalMs = first.totalMs,
+                                    sizeKb = first.sizeKb,
+                                    error = "响应不是有效的影视仓配置(JSON/加密/隐写)"
+                                )
+                            } else if (parsed.kind == RepoKind.UNKNOWN) {
+                                SingleFlightProbeResult(
+                                    ok = false,
+                                    kind = RepoKind.UNKNOWN,
+                                    format = parsed.format,
+                                    ttfbMs = first.ttfbMs,
+                                    totalMs = first.totalMs,
+                                    sizeKb = first.sizeKb,
+                                    error = "配置结构不可识别(非单仓/多仓)"
+                                )
+                            } else {
+                                parsed.liveUrls.forEach(discoveredLivesSet::add)
+
+                                val ttfbSamples = mutableListOf<Long>()
+                                val totalSamples = mutableListOf<Long>()
+                                first.ttfbMs?.let(ttfbSamples::add)
+                                first.totalMs?.let(totalSamples::add)
+
+                                val extraSamples = (settings.speedSamples - 1).coerceIn(0, 4)
+                                repeat(extraSamples) {
+                                    currentCoroutineContext().ensureActive()
+                                    val sampleResp = httpClient.fetch(
+                                        rawUrl = rawUrl,
+                                        connectTimeoutMs = settings.connectTimeoutMs,
+                                        readTimeoutMs = settings.readTimeoutMs,
+                                        httpsOnly = settings.httpsOnly
+                                    )
+                                    if (sampleResp.ok) {
+                                        sampleResp.ttfbMs?.let(ttfbSamples::add)
+                                        sampleResp.totalMs?.let(totalSamples::add)
+                                    }
+                                }
+
+                                val medTtfb = medianLong(ttfbSamples)
+                                val medTotal = medianLong(totalSamples)
+                                val sizeKb = first.sizeKb ?: 0.0
+                                val speedKbps = if (medTtfb != null && medTotal != null && sizeKb > 0.0) {
+                                    sizeKb / max(medTotal - medTtfb, 1L).toDouble() * 1000.0
+                                } else null
+
+                                val flags = buildSet {
+                                    if (first.isHttps) add(SecurityFlag.HTTPS_SAFE) else add(SecurityFlag.CLEARTEXT_HTTP)
+                                    if (parsed.hasCleartextSpiderJar) add(SecurityFlag.CLEARTEXT_SPIDER_JAR)
+                                }
+
+                                SingleFlightProbeResult(
+                                    ok = true,
+                                    kind = parsed.kind,
+                                    format = parsed.format,
+                                    detectedName = parsed.name,
+                                    siteCount = parsed.siteCount,
+                                    ttfbMs = medTtfb,
+                                    totalMs = medTotal,
+                                    sizeKb = first.sizeKb,
+                                    speedKbps = speedKbps,
+                                    securityFlags = flags,
+                                    subEntries = parsed.subEntries,
+                                    liveUrls = parsed.liveUrls
+                                )
+                            }
                         }
                     }
+                    newDeferred.complete(probeResult)
+                    return probeResult to false
+                } catch (t: Throwable) {
+                    newDeferred.completeExceptionally(t)
+                    throw t
                 }
-                newDeferred.complete(probeResult)
-                return probeResult to false
-            } catch (t: Throwable) {
-                newDeferred.completeExceptionally(t)
-                throw t
-            }
-        }
-
-        suspend fun probeNodeRecursive(
-            seed: SeedLine,
-            depth: Int,
-            ancestors: Set<String>
-        ): RepoNode {
-            currentCoroutineContext().ensureActive()
-            val nodeId = "node-${nodeIdSeq.getAndIncrement()}"
-            val validation = UrlSecurityValidator.validateAndPrepareUrl(seed.url, httpsOnly = settings.httpsOnly)
-            if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
-                val done = completedNodes.incrementAndGet()
-                emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
-                return RepoNode(
-                    id = nodeId,
-                    name = seed.name,
-                    url = seed.url,
-                    normalizedUrl = seed.url.trim(),
-                    depth = depth,
-                    available = false,
-                    error = validation.reason
-                )
             }
 
-            val valid = validation as UrlSecurityValidator.ValidationResult.Valid
-            val normKey = valid.normalizedKey
+            suspend fun probeNodeRecursive(
+                seed: SeedLine,
+                depth: Int,
+                ancestors: Set<String>
+            ): RepoNode {
+                currentCoroutineContext().ensureActive()
+                val nodeId = "node-${nodeIdSeq.getAndIncrement()}"
+                val validation = UrlSecurityValidator.validateAndPrepareUrl(seed.url, httpsOnly = settings.httpsOnly)
+                if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = seed.name,
+                        url = seed.url,
+                        normalizedUrl = seed.url.trim(),
+                        depth = depth,
+                        available = false,
+                        error = validation.reason
+                    )
+                }
 
-            // 环路保护：拦截 A -> B -> A 循环引用
-            if (normKey in ancestors) {
+                val valid = validation as UrlSecurityValidator.ValidationResult.Valid
+                val normKey = valid.normalizedKey
+
+                if (normKey in ancestors) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = seed.name,
+                        url = seed.url,
+                        normalizedUrl = normKey,
+                        depth = depth,
+                        available = false,
+                        error = "检测到多仓循环引用，已自动断环"
+                    )
+                }
+
+                val (res, fromCache) = fetchAndVerifyOnce(seed.url, normKey)
+                val resolvedName = seed.name.ifBlank { res.detectedName }
+
+                if (!res.ok) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = resolvedName,
+                        url = seed.url,
+                        normalizedUrl = normKey,
+                        kind = res.kind,
+                        available = false,
+                        speedGrade = SpeedGrade.UNAVAILABLE,
+                        ttfbMs = res.ttfbMs,
+                        totalMs = res.totalMs,
+                        sizeKb = res.sizeKb,
+                        payloadFormat = res.format,
+                        isSharedRef = fromCache,
+                        depth = depth,
+                        error = res.error
+                    )
+                }
+
+                if (res.kind == RepoKind.SINGLE) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = resolvedName,
+                        url = seed.url,
+                        normalizedUrl = normKey,
+                        kind = RepoKind.SINGLE,
+                        available = true,
+                        speedGrade = SpeedGrade.fromLatency(true, res.totalMs),
+                        ttfbMs = res.ttfbMs,
+                        totalMs = res.totalMs,
+                        sizeKb = res.sizeKb,
+                        speedKbps = res.speedKbps,
+                        siteCount = res.siteCount,
+                        payloadFormat = res.format,
+                        securityFlags = res.securityFlags,
+                        isSharedRef = fromCache,
+                        depth = depth,
+                        note = res.format.badgeNote
+                    )
+                }
+
+                if (depth >= settings.maxDepth) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = resolvedName,
+                        url = seed.url,
+                        normalizedUrl = normKey,
+                        kind = res.kind,
+                        available = false,
+                        ttfbMs = res.ttfbMs,
+                        totalMs = res.totalMs,
+                        declaredChildCount = res.subEntries.size,
+                        payloadFormat = res.format,
+                        securityFlags = res.securityFlags,
+                        depth = depth,
+                        note = res.format.badgeNote,
+                        error = "超过最大嵌套深度(${settings.maxDepth})"
+                    )
+                }
+
+                if (!expandedMultiUrls.add(normKey)) {
+                    val done = completedNodes.incrementAndGet()
+                    emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+                    return RepoNode(
+                        id = nodeId,
+                        name = resolvedName,
+                        url = seed.url,
+                        normalizedUrl = normKey,
+                        kind = res.kind,
+                        available = false,
+                        declaredChildCount = res.subEntries.size,
+                        isSharedRef = true,
+                        depth = depth,
+                        error = "该多仓已在其他分支展开"
+                    )
+                }
+
+                val allValidSeeds = res.subEntries
+                    .filter { UrlSecurityValidator.validateAndPrepareUrl(it.url, settings.httpsOnly) is UrlSecurityValidator.ValidationResult.Valid }
+                val truncated = allValidSeeds.size > settings.maxChildrenPerMulti
+                val validChildrenSeeds = allValidSeeds.take(settings.maxChildrenPerMulti)
+
+                totalPlanned.addAndGet(validChildrenSeeds.size)
+                val nextAncestors = ancestors + normKey
+                val completedChildrenMap = ConcurrentHashMap<Int, RepoNode>()
+
+                try {
+                    supervisorScope {
+                        validChildrenSeeds.mapIndexed { idx, childSeed ->
+                            async(threadPoolManager.probeIoDispatcher) {
+                                val childNode = probeNodeRecursive(childSeed, depth + 1, nextAncestors)
+                                completedChildrenMap[idx] = childNode
+                                childNode
+                            }
+                        }.awaitAll()
+                    }
+                } catch (ce: CancellationException) {
+                    // 子仓中途取消时，保留已完成测速的子仓并向上组装父多仓
+                    val partialChildren = completedChildrenMap.entries.sortedBy { it.key }.map { it.value }
+                    if (partialChildren.isNotEmpty()) {
+                        val anyOk = partialChildren.any { it.available }
+                        return RepoNode(
+                            id = nodeId,
+                            name = resolvedName,
+                            url = seed.url,
+                            normalizedUrl = normKey,
+                            kind = res.kind,
+                            available = anyOk,
+                            speedGrade = SpeedGrade.fromLatency(anyOk, res.totalMs),
+                            ttfbMs = res.ttfbMs,
+                            totalMs = res.totalMs,
+                            sizeKb = res.sizeKb,
+                            speedKbps = res.speedKbps,
+                            declaredChildCount = res.subEntries.size,
+                            payloadFormat = res.format,
+                            securityFlags = res.securityFlags,
+                            depth = depth,
+                            note = res.format.badgeNote,
+                            error = "已中途停止（完成 ${partialChildren.size}/${validChildrenSeeds.size} 子仓）",
+                            children = partialChildren
+                        )
+                    }
+                    throw ce
+                }
+
+                val childNodes = completedChildrenMap.entries.sortedBy { it.key }.map { it.value }
+                val anyChildAvailable = childNodes.any { it.available }
                 val done = completedNodes.incrementAndGet()
                 emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
-                return RepoNode(
-                    id = nodeId,
-                    name = seed.name,
-                    url = seed.url,
-                    normalizedUrl = normKey,
-                    depth = depth,
-                    available = false,
-                    error = "检测到多仓循环引用，已自动断环"
-                )
-            }
 
-            val (res, fromCache) = fetchAndVerifyOnce(seed.url, normKey)
-            val resolvedName = seed.name.ifBlank { res.detectedName }
+                val multiWarn = when {
+                    !anyChildAvailable -> "多仓内无可用子线路"
+                    truncated -> "子仓过多，已截取前 ${settings.maxChildrenPerMulti}/${allValidSeeds.size} 条验证"
+                    else -> ""
+                }
 
-            if (!res.ok) {
-                val done = completedNodes.incrementAndGet()
-                emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
                 return RepoNode(
                     id = nodeId,
                     name = resolvedName,
                     url = seed.url,
                     normalizedUrl = normKey,
                     kind = res.kind,
-                    available = false,
-                    speedGrade = SpeedGrade.UNAVAILABLE,
-                    ttfbMs = res.ttfbMs,
-                    totalMs = res.totalMs,
-                    sizeKb = res.sizeKb,
-                    payloadFormat = res.format,
-                    isSharedRef = fromCache,
-                    depth = depth,
-                    error = res.error
-                )
-            }
-
-            // 单仓线路：直接返回真实测速结果（即使是复用缓存也保留真实可用状态！）
-            if (res.kind == RepoKind.SINGLE) {
-                val done = completedNodes.incrementAndGet()
-                emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
-                return RepoNode(
-                    id = nodeId,
-                    name = resolvedName,
-                    url = seed.url,
-                    normalizedUrl = normKey,
-                    kind = RepoKind.SINGLE,
-                    available = true,
-                    speedGrade = SpeedGrade.fromLatency(true, res.totalMs),
+                    available = anyChildAvailable,
+                    speedGrade = SpeedGrade.fromLatency(anyChildAvailable, res.totalMs),
                     ttfbMs = res.ttfbMs,
                     totalMs = res.totalMs,
                     sizeKb = res.sizeKb,
                     speedKbps = res.speedKbps,
-                    siteCount = res.siteCount,
+                    declaredChildCount = res.subEntries.size,
                     payloadFormat = res.format,
                     securityFlags = res.securityFlags,
                     isSharedRef = fromCache,
-                    depth = depth
-                )
-            }
-
-            // 多仓线路：检查深度上限及多仓重复展开控制
-            if (depth >= settings.maxDepth) {
-                val done = completedNodes.incrementAndGet()
-                emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
-                return RepoNode(
-                    id = nodeId,
-                    name = resolvedName,
-                    url = seed.url,
-                    normalizedUrl = normKey,
-                    kind = res.kind,
-                    available = false,
-                    ttfbMs = res.ttfbMs,
-                    totalMs = res.totalMs,
-                    payloadFormat = res.format,
-                    securityFlags = res.securityFlags,
                     depth = depth,
-                    error = "超过最大嵌套深度(${settings.maxDepth})"
+                    note = res.format.badgeNote,
+                    error = multiWarn,
+                    children = childNodes
                 )
             }
 
-            if (!expandedMultiUrls.add(normKey)) {
-                val done = completedNodes.incrementAndGet()
-                emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
-                return RepoNode(
-                    id = nodeId,
-                    name = resolvedName,
-                    url = seed.url,
-                    normalizedUrl = normKey,
-                    kind = res.kind,
-                    available = false,
-                    isSharedRef = true,
-                    depth = depth,
-                    error = "该多仓已在其他分支展开"
-                )
-            }
-
-            val validChildrenSeeds = res.subEntries
-                .filter { UrlSecurityValidator.validateAndPrepareUrl(it.url, settings.httpsOnly) is UrlSecurityValidator.ValidationResult.Valid }
-                .take(settings.maxChildrenPerMulti)
-
-            totalPlanned.addAndGet(validChildrenSeeds.size)
-            val nextAncestors = ancestors + normKey
-
-            val childNodes = supervisorScope {
-                validChildrenSeeds.map { childSeed ->
+            supervisorScope {
+                topLevelSeeds.mapIndexed { idx, seed ->
                     async(threadPoolManager.probeIoDispatcher) {
-                        probeNodeRecursive(childSeed, depth + 1, nextAncestors)
+                        val rootNode = probeNodeRecursive(seed, depth = 0, ancestors = emptySet())
+                        partialCompletedRoots[idx] = rootNode
+                        rootNode
                     }
                 }.awaitAll()
             }
+        } catch (_: CancellationException) {
+            wasCancelled = true
+            httpClient.cancelAllCalls()
+        }
 
-            // 修复原版空壳多仓误判可用的 Bug：多仓仅在至少含 1 条可用子线路时才标记为可用
-            val anyChildAvailable = childNodes.any { it.available }
-            val done = completedNodes.incrementAndGet()
-            emitThrottled(ScanStage.PROBING, done, totalPlanned.get(), seed.url)
+        // ==================== 阶段 3：NonCancellable 保护下保留已完成结果、排序并导出 ====================
+        return withContext(NonCancellable + threadPoolManager.cpuParseDispatcher) {
+            val rawRoots = partialCompletedRoots.entries.sortedBy { it.key }.map { it.value }
+            val orderedRoots = RepoTreeSorter.orderTree(rawRoots)
+            val cfg = buildExportedConfig(orderedRoots)
+            val stats = ScanStatistics.compute(orderedRoots, exportedCount = cfg.urls.size)
+            val totalDuration = System.currentTimeMillis() - startMs
 
-            return RepoNode(
-                id = nodeId,
-                name = resolvedName,
-                url = seed.url,
-                normalizedUrl = normKey,
-                kind = res.kind,
-                available = anyChildAvailable,
-                speedGrade = SpeedGrade.fromLatency(anyChildAvailable, res.totalMs),
-                ttfbMs = res.ttfbMs,
-                totalMs = res.totalMs,
-                sizeKb = res.sizeKb,
-                speedKbps = res.speedKbps,
-                payloadFormat = res.format,
-                securityFlags = res.securityFlags,
-                isSharedRef = fromCache,
-                depth = depth,
-                error = if (anyChildAvailable) "" else "多仓内无可用子线路",
-                children = childNodes
+            emitThrottled(
+                stage = if (wasCancelled) ScanStage.CANCELLED else ScanStage.COMPLETED,
+                completed = orderedRoots.size,
+                total = orderedRoots.size.coerceAtLeast(1),
+                currentUrl = "",
+                force = true
+            )
+
+            PipelineOutput(
+                roots = orderedRoots,
+                exportedConfig = cfg,
+                statistics = stats,
+                discoveredLiveUrls = discoveredLivesSet.toList(),
+                durationMs = totalDuration,
+                cancelled = wasCancelled
             )
         }
-
-        val rootNodes = supervisorScope {
-            topLevelSeeds.map { seed ->
-                async(threadPoolManager.probeIoDispatcher) {
-                    probeNodeRecursive(seed, depth = 0, ancestors = emptySet())
-                }
-            }.awaitAll()
-        }
-
-        // ==================== 阶段 3：CPU 池去重清洗并构建导出配置 ====================
-        emitThrottled(ScanStage.EXPORTING, completedNodes.get(), totalPlanned.get(), "正在生成排序后的多仓配置...", force = true)
-        val (exportedConfig, statistics) = withContext(threadPoolManager.cpuParseDispatcher) {
-            val cfg = buildExportedConfig(rootNodes)
-            val stats = ScanStatistics.compute(rootNodes, exportedCount = cfg.urls.size)
-            cfg to stats
-        }
-
-        val totalDuration = System.currentTimeMillis() - startMs
-        emitThrottled(ScanStage.COMPLETED, totalPlanned.get(), totalPlanned.get(), "", force = true)
-
-        return PipelineOutput(
-            roots = rootNodes,
-            exportedConfig = exportedConfig,
-            statistics = statistics,
-            durationMs = totalDuration
-        )
     }
 
-    /**
-     * 收集所有可用的单仓叶子节点，清洗 GitHub 代理前缀并按真实响应延迟升序排列导出
-     */
     fun buildExportedConfig(roots: List<RepoNode>): ExportedUrlsConfig {
         data class Candidate(val latencyMs: Long, val name: String, val cleanedUrl: String)
 

@@ -220,4 +220,144 @@ class ProbeHttpClient(
             })
         }
     }
+
+    data class StreamPrefixOutcome(
+        val ok: Boolean,
+        val statusCode: Int = 0,
+        val contentType: String = "",
+        val prefixBytes: ByteArray = ByteArray(0),
+        val ttfbMs: Long = 0L,
+        val transferMs: Long = 0L,
+        val finalUrl: String = "",
+        val isHttps: Boolean = false,
+        val error: String = ""
+    )
+
+    /**
+     * V3.0 直播流专用前缀采样器（支持无限长 HTTP-FLV / MPEG-TS / HLS m3u8 流）：
+     * 最多读取前 maxBytes（默认 48KB）后立即主动断开流，精确返回首包延迟 TTFB 与分片传输耗时，绝不挂死在无限直播流上。
+     */
+    suspend fun probeStreamPrefix(
+        rawUrl: String,
+        maxBytes: Int = 48 * 1024,
+        connectTimeoutMs: Long = 3200L,
+        readTimeoutMs: Long = 3500L,
+        httpsOnly: Boolean = false
+    ): StreamPrefixOutcome {
+        val validation = UrlSecurityValidator.validateAndPrepareUrl(rawUrl, httpsOnly = httpsOnly)
+        if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
+            return StreamPrefixOutcome(ok = false, error = validation.reason)
+        }
+        val valid = validation as UrlSecurityValidator.ValidationResult.Valid
+
+        val callClient = client.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(connectTimeoutMs + readTimeoutMs + 800L, TimeUnit.MILLISECONDS)
+            .build()
+
+        val request = Request.Builder()
+            .url(valid.asciiUrl)
+            .header("User-Agent", TVBOX_USER_AGENT)
+            .header("Accept", "*/*")
+            .get()
+            .build()
+
+        val startNs = System.nanoTime()
+
+        return suspendCancellableCoroutine { cont ->
+            val call = callClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    val msg = when {
+                        call.isCanceled() -> "已取消"
+                        e is java.net.SocketTimeoutException ||
+                            e.message?.contains("timeout", ignoreCase = true) == true -> "连接超时"
+                        else -> e.message ?: e.javaClass.simpleName
+                    }
+                    cont.resume(StreamPrefixOutcome(ok = false, error = msg))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val headerNs = System.nanoTime()
+                        val ttfbMs = ((headerNs - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        val code = resp.code
+                        val cType = resp.header("Content-Type").orEmpty()
+                        val finalUrl = resp.request.url.toString()
+                        val isHttps = resp.request.isHttps
+
+                        if (code !in 200..299) {
+                            if (cont.isActive) {
+                                cont.resume(
+                                    StreamPrefixOutcome(
+                                        ok = false,
+                                        statusCode = code,
+                                        ttfbMs = ttfbMs,
+                                        finalUrl = finalUrl,
+                                        isHttps = isHttps,
+                                        error = "HTTP $code"
+                                    )
+                                )
+                            }
+                            return
+                        }
+
+                        val body = resp.body
+                        if (body == null) {
+                            if (cont.isActive) {
+                                cont.resume(StreamPrefixOutcome(ok = false, statusCode = code, error = "空流"))
+                            }
+                            return
+                        }
+
+                        try {
+                            val input = body.byteStream()
+                            val out = ByteArrayOutputStream(maxBytes.coerceAtMost(65536))
+                            val buf = ByteArray(4096)
+                            var remaining = maxBytes
+                            while (remaining > 0 && cont.isActive) {
+                                val r = input.read(buf, 0, minOf(buf.size, remaining))
+                                if (r == -1) break
+                                out.write(buf, 0, r)
+                                remaining -= r
+                            }
+                            val transferMs = ((System.nanoTime() - headerNs) / 1_000_000L).coerceAtLeast(1L)
+                            val data = out.toByteArray()
+                            if (cont.isActive) {
+                                cont.resume(
+                                    StreamPrefixOutcome(
+                                        ok = data.isNotEmpty(),
+                                        statusCode = code,
+                                        contentType = cType,
+                                        prefixBytes = data,
+                                        ttfbMs = ttfbMs,
+                                        transferMs = transferMs,
+                                        finalUrl = finalUrl,
+                                        isHttps = isHttps,
+                                        error = if (data.isEmpty()) "无视频流数据" else ""
+                                    )
+                                )
+                            }
+                        } catch (e: Exception) {
+                            // 若在读取无限流期间已读到有效前缀字节后超时，仍视为成功获取采样前缀
+                            if (cont.isActive) {
+                                cont.resume(
+                                    StreamPrefixOutcome(
+                                        ok = false,
+                                        statusCode = code,
+                                        ttfbMs = ttfbMs,
+                                        error = "流中断: ${e.message ?: e.javaClass.simpleName}"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
 }

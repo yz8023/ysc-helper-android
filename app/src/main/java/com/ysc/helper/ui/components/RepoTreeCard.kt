@@ -159,17 +159,36 @@ fun RepoTreeCard(
                         MetaText("速率 $speedStr")
                     }
                     if (node.kind.isMulti) {
-                        MetaText("子仓 ${node.children.size} 个")
+                        val totalDecl = if (node.declaredChildCount > node.children.size) {
+                            "${node.children.size}/${node.declaredChildCount}"
+                        } else {
+                            "${node.children.size}"
+                        }
+                        MetaText("子仓 $totalDecl 个")
                         Text(
                             text = "✓ ${node.availableChildCount} 可用",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = StatusOkGreen
                         )
+                        if (node.error.isNotBlank()) {
+                            Text(
+                                text = node.error,
+                                fontSize = 11.sp,
+                                color = StatusWarnAmber
+                            )
+                        }
                     } else if (node.siteCount > 0) {
                         MetaText("站点 ${node.siteCount}")
                     }
-                    if (node.payloadFormat != PayloadFormat.PLAIN_JSON && node.payloadFormat != PayloadFormat.UNRECOGNIZED) {
+                    if (node.note.isNotBlank()) {
+                        Text(
+                            text = node.note,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = PrimaryBlue
+                        )
+                    } else if (node.payloadFormat != PayloadFormat.PLAIN_JSON && node.payloadFormat != PayloadFormat.UNRECOGNIZED) {
                         MetaText(node.payloadFormat.label)
                     }
                     if (SecurityFlag.CLEARTEXT_SPIDER_JAR in node.securityFlags) {

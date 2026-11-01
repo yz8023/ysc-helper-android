@@ -12,8 +12,8 @@ interface ScanHistoryDao {
     @Query("SELECT * FROM scan_history ORDER BY timestamp DESC")
     fun observeAll(): Flow<List<ScanHistoryEntity>>
 
-    @Query("SELECT * FROM scan_history ORDER BY timestamp DESC LIMIT 1")
-    suspend fun getLatest(): ScanHistoryEntity?
+    @Query("SELECT * FROM scan_history WHERE recordType = :type ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestByType(type: String): ScanHistoryEntity?
 
     @Query("SELECT * FROM scan_history WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): ScanHistoryEntity?
@@ -24,6 +24,9 @@ interface ScanHistoryDao {
     @Query("DELETE FROM scan_history WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("DELETE FROM scan_history")
+    suspend fun deleteAll()
+
     @Query("SELECT * FROM scan_history ORDER BY timestamp DESC LIMIT -1 OFFSET :keepCount")
-    suspend fun getOverflowRecords(keepCount: Int = 20): List<ScanHistoryEntity>
+    suspend fun getOverflowRecords(keepCount: Int = 30): List<ScanHistoryEntity>
 }

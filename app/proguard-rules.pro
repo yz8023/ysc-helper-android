@@ -1,4 +1,4 @@
-# Kotlinx Serialization
+# Kotlinx Serialization (cover all @Serializable classes across model & repository)
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
@@ -7,11 +7,11 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.ysc.helper.model.**$$serializer { *; }
--keepclassmembers class com.ysc.helper.model.** {
+-keep,includedescriptorclasses class com.ysc.helper.**$$serializer { *; }
+-keepclassmembers class com.ysc.helper.** {
     *** Companion;
 }
--keepclasseswithmembers class com.ysc.helper.model.** {
+-keepclasseswithmembers class com.ysc.helper.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 

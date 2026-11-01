@@ -4,9 +4,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,11 +35,13 @@ import com.ysc.helper.viewmodel.MainViewModel
 fun MainScreen(
     viewModel: MainViewModel,
     onRequestCreateDocument: () -> Unit,
+    onRequestCreateM3uDocument: () -> Unit,
     onCopyToClipboard: (label: String, text: String) -> Unit
 ) {
     val activeTab by viewModel.activeTab.collectAsState()
     val isRunning by viewModel.isRunning.collectAsState()
     val progress by viewModel.progress.collectAsState()
+    val batchInputText by viewModel.batchInputText.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val customSeeds by viewModel.customSeeds.collectAsState()
@@ -46,6 +49,16 @@ fun MainScreen(
     val filteredTree by viewModel.filteredTree.collectAsState()
     val filterState by viewModel.filterState.collectAsState()
     val expandedNodeIds by viewModel.expandedNodeIds.collectAsState()
+
+    val isLiveRunning by viewModel.isLiveRunning.collectAsState()
+    val liveProgress by viewModel.liveProgress.collectAsState()
+    val liveSnapshot by viewModel.liveSnapshot.collectAsState()
+    val expandedLiveGroups by viewModel.expandedLiveGroups.collectAsState()
+    val selectedLiveUrls by viewModel.selectedLiveUrls.collectAsState()
+    val bestActiveGroups by viewModel.bestActiveGroups.collectAsState()
+    val liveKeyword by viewModel.liveKeyword.collectAsState()
+    val liveOnlyAvailable by viewModel.liveOnlyAvailable.collectAsState()
+
     val historyList by viewModel.historyList.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -62,12 +75,12 @@ fun MainScreen(
                 title = {
                     Column {
                         Text(
-                            text = "影视仓接口助手",
+                            text = "影视仓接口助手 V3.0",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp
                         )
                         Text(
-                            text = "原生正式版 · 多线程池并发探测 / 隐写解密 / SSRF防护",
+                            text = "原生正式版 · 影视源极速探测 / 直播源真流优选 / 隐写解密",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -88,10 +101,16 @@ fun MainScreen(
                     label = { Text("任务") }
                 )
                 NavigationBarItem(
-                    selected = activeTab == AppTab.RESULT,
-                    onClick = { viewModel.selectTab(AppTab.RESULT) },
-                    icon = { Icon(Icons.Default.Assessment, contentDescription = null) },
-                    label = { Text("结果") }
+                    selected = activeTab == AppTab.VOD_RESULT,
+                    onClick = { viewModel.selectTab(AppTab.VOD_RESULT) },
+                    icon = { Icon(Icons.Default.VideoLibrary, contentDescription = null) },
+                    label = { Text("影视源") }
+                )
+                NavigationBarItem(
+                    selected = activeTab == AppTab.LIVE,
+                    onClick = { viewModel.selectTab(AppTab.LIVE) },
+                    icon = { Icon(Icons.Default.LiveTv, contentDescription = null) },
+                    label = { Text("直播源") }
                 )
                 NavigationBarItem(
                     selected = activeTab == AppTab.HISTORY,
@@ -110,19 +129,22 @@ fun MainScreen(
             when (activeTab) {
                 AppTab.TASK -> TaskScreen(
                     isRunning = isRunning,
+                    isLiveRunning = isLiveRunning,
                     progress = progress,
+                    batchInputText = batchInputText,
                     telemetry = telemetry,
                     settings = settings,
                     customSeeds = customSeeds,
-                    onStartFullScan = { viewModel.startScan(onlyCustomSeeds = false) },
-                    onStartCustomOnlyScan = { viewModel.startScan(onlyCustomSeeds = true) },
+                    onBatchInputChange = viewModel::updateBatchInputText,
+                    onStartFullScan = viewModel::startFullScan,
+                    onStartGivenInputScan = viewModel::startGivenInputScan,
                     onCancelScan = viewModel::cancelScan,
                     onUpdateSettings = viewModel::updateProbeSettings,
                     onAddCustomSeed = viewModel::addCustomSeedLine,
                     onRemoveCustomSeed = viewModel::removeCustomSeedLine
                 )
 
-                AppTab.RESULT -> ResultScreen(
+                AppTab.VOD_RESULT -> ResultScreen(
                     statistics = statistics,
                     filteredTree = filteredTree,
                     filterState = filterState,
@@ -145,10 +167,50 @@ fun MainScreen(
                     }
                 )
 
+                AppTab.LIVE -> LiveScreen(
+                    isLiveRunning = isLiveRunning,
+                    isVodRunning = isRunning,
+                    liveProgress = liveProgress,
+                    snapshot = liveSnapshot,
+                    expandedGroups = expandedLiveGroups,
+                    selectedUrls = selectedLiveUrls,
+                    bestActiveGroups = bestActiveGroups,
+                    keyword = liveKeyword,
+                    onlyAvailable = liveOnlyAvailable,
+                    onStartLiveScan = viewModel::startLiveScan,
+                    onCancelLiveScan = viewModel::cancelLiveScan,
+                    onKeywordChange = viewModel::updateLiveKeyword,
+                    onToggleOnlyAvailable = viewModel::toggleLiveOnlyAvailable,
+                    onToggleGroupExpand = viewModel::toggleLiveGroupExpanded,
+                    onExpandOrCollapseAll = viewModel::expandOrCollapseAllLiveGroups,
+                    onToggleChannelSelected = viewModel::toggleLiveChannelSelected,
+                    onToggleGroupSelectAll = viewModel::toggleLiveGroupSelectAll,
+                    onToggleGroupSelectBest = viewModel::toggleLiveGroupSelectBest,
+                    onSelectBestAllGroups = viewModel::selectBestAllLiveGroups,
+                    onClearSelection = viewModel::clearLiveSelection,
+                    onExportM3uFile = onRequestCreateM3uDocument,
+                    onCopyM3uText = {
+                        val m3u = viewModel.getExportM3uOrNull()
+                        if (m3u != null) {
+                            onCopyToClipboard("ysc_live_m3u", m3u)
+                        }
+                    },
+                    onCopyTxtText = {
+                        val txt = viewModel.getExportTvBoxTxtOrNull()
+                        if (txt != null) {
+                            onCopyToClipboard("ysc_live_txt", txt)
+                        }
+                    },
+                    onCopyStreamUrl = { url ->
+                        onCopyToClipboard("ysc_stream_url", url)
+                    }
+                )
+
                 AppTab.HISTORY -> HistoryScreen(
                     historyItems = historyList,
                     onRestore = viewModel::restoreHistory,
-                    onDelete = viewModel::deleteHistory
+                    onDelete = viewModel::deleteHistory,
+                    onClearAll = viewModel::clearAllHistory
                 )
             }
         }
