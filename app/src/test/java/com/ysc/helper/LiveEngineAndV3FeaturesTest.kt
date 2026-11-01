@@ -7,6 +7,7 @@ import com.ysc.helper.model.LiveChannelItem
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.RepoTreeSorter
+import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.parser.TvBoxPayloadParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -389,5 +390,156 @@ class LiveEngineAndV3FeaturesTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun `VodTreeFilter allows full expand and collapse under default availableOnly filter`() {
+        val childOk = RepoNode(
+            id = "c-1",
+            name = "肥猫极速子仓",
+            url = "https://example.com/c1.json",
+            normalizedUrl = "https://example.com/c1.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.FAST,
+            totalMs = 180L,
+            depth = 1
+        )
+        val childBad = RepoNode(
+            id = "c-2",
+            name = "失效子仓",
+            url = "https://example.com/c2.json",
+            normalizedUrl = "https://example.com/c2.json",
+            kind = RepoKind.SINGLE,
+            available = false,
+            speedGrade = SpeedGrade.UNAVAILABLE,
+            depth = 1
+        )
+        val multiRoot = RepoNode(
+            id = "m-1",
+            name = "欧歌多仓",
+            url = "https://example.com/multi.json",
+            normalizedUrl = "https://example.com/multi.json",
+            kind = RepoKind.MULTI_STOREHOUSE,
+            available = true,
+            children = listOf(childOk, childBad)
+        )
+        val singleRoot = RepoNode(
+            id = "s-1",
+            name = "饭太硬单仓",
+            url = "https://example.com/single.json",
+            normalizedUrl = "https://example.com/single.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.FAST,
+            totalMs = 120L
+        )
+
+        val filtered = com.ysc.helper.viewmodel.VodTreeFilter.computeFilteredTree(
+            roots = listOf(multiRoot, singleRoot),
+            filter = com.ysc.helper.model.FilterState(availableOnly = true)
+        )
+
+        assertEquals(setOf("m-1"), filtered.expandableMultiIds)
+        // 默认折叠时：扁平化仅包含 2 个顶层节点
+        val collapsedList = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(filtered.visibleRoots, emptySet())
+        assertEquals(listOf("m-1", "s-1"), collapsedList.map { it.id })
+
+        // 点击展开 m-1：立即展示可用子仓 c-1（过滤掉不可用 c-2）
+        val expandedList = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(filtered.visibleRoots, setOf("m-1"))
+        assertEquals(listOf("m-1", "c-1", "s-1"), expandedList.map { it.id })
+
+        // 再次点击收起或全部收起：100% 恢复折叠，不被筛选态锁死
+        val reCollapsed = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(filtered.visibleRoots, emptySet())
+        assertEquals(listOf("m-1", "s-1"), reCollapsed.map { it.id })
+    }
+
+    @Test
+    fun `VodTreeFilter preserves multi-repo children when filtering by Multi kind or multi-repo name`() {
+        val child1 = RepoNode(
+            id = "c-10",
+            name = "南风线路",
+            url = "https://example.com/nanfeng.json",
+            normalizedUrl = "https://example.com/nanfeng.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.FAST,
+            depth = 1
+        )
+        val multiStore = RepoNode(
+            id = "m-store",
+            name = "多多聚合多仓",
+            url = "https://example.com/store.json",
+            normalizedUrl = "https://example.com/store.json",
+            kind = RepoKind.MULTI_STOREHOUSE,
+            available = true,
+            children = listOf(child1)
+        )
+        val multiUrls = RepoNode(
+            id = "m-urls",
+            name = "拾光多仓urls",
+            url = "https://example.com/urls.json",
+            normalizedUrl = "https://example.com/urls.json",
+            kind = RepoKind.MULTI_URLS,
+            available = true,
+            children = listOf(child1.copy(id = "c-11"))
+        )
+
+        // 切换「多仓」标签时，同时匹配 storeHouse 与 urls 两种多仓，且保留各自子仓供展开/收起
+        val multiFiltered = com.ysc.helper.viewmodel.VodTreeFilter.computeFilteredTree(
+            roots = listOf(multiStore, multiUrls),
+            filter = com.ysc.helper.model.FilterState(kind = RepoKind.MULTI_STOREHOUSE, availableOnly = true)
+        )
+        assertEquals(2, multiFiltered.visibleRoots.size)
+        assertEquals(setOf("m-store", "m-urls"), multiFiltered.expandableMultiIds)
+
+        val expandedAll = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(
+            multiFiltered.visibleRoots,
+            multiFiltered.expandableMultiIds
+        )
+        assertEquals(listOf("m-store", "c-10", "m-urls", "c-11"), expandedAll.map { it.id })
+    }
+
+    @Test
+    fun `VodTreeFilter computes keywordMatchedMultiIds for search and allows manual collapse afterwards`() {
+        val targetChild = RepoNode(
+            id = "c-99",
+            name = "毒盒专属极速源",
+            url = "https://example.com/duhe.json",
+            normalizedUrl = "https://example.com/duhe.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.FAST,
+            depth = 1
+        )
+        val multi = RepoNode(
+            id = "m-99",
+            name = "综合多仓",
+            url = "https://example.com/all.json",
+            normalizedUrl = "https://example.com/all.json",
+            kind = RepoKind.MULTI_STOREHOUSE,
+            available = true,
+            children = listOf(targetChild)
+        )
+
+        val searchTree = com.ysc.helper.viewmodel.VodTreeFilter.computeFilteredTree(
+            roots = listOf(multi),
+            filter = com.ysc.helper.model.FilterState(keyword = "毒盒", availableOnly = true)
+        )
+        assertEquals(setOf("m-99"), searchTree.keywordMatchedMultiIds)
+
+        // 初始搜索词自动展开
+        val autoOpen = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(
+            searchTree.visibleRoots,
+            searchTree.keywordMatchedMultiIds
+        )
+        assertEquals(listOf("m-99", "c-99"), autoOpen.map { it.id })
+
+        // 用户手动点击收起后立即折叠
+        val manualClose = com.ysc.helper.viewmodel.VodTreeFilter.flattenVisibleNodes(
+            searchTree.visibleRoots,
+            emptySet()
+        )
+        assertEquals(listOf("m-99"), manualClose.map { it.id })
     }
 }

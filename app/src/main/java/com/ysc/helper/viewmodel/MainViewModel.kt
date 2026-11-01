@@ -58,8 +58,130 @@ enum class AppTab(val title: String) {
 data class FilteredTreeData(
     val visibleRoots: List<RepoNode> = emptyList(),
     val matchedNodeCount: Int = 0,
-    val autoExpandedIds: Set<String> = emptySet()
+    val keywordMatchedMultiIds: Set<String> = emptySet(),
+    val expandableMultiIds: Set<String> = emptySet()
 )
+
+/**
+ * 影视源多仓树纯函数筛选与扁平化引擎：
+ * - 统一管理筛选条件（仅看可用、单线路、多仓、极速、关键词）；
+ * - 严格以用户控制的 expandedIds 作为唯一展开状态数据源，彻底杜绝筛选态锁死导致无法收起/展开的问题；
+ * - 当多仓节点自身命中（如筛选「多仓」或搜索多仓名）时，完整保留其符合可用性/测速条件的子线路，确保随时可展开查看。
+ */
+object VodTreeFilter {
+
+    fun computeFilteredTree(roots: List<RepoNode>, filter: FilterState): FilteredTreeData {
+        val q = filter.keyword.trim().lowercase(Locale.ROOT)
+        val hasAnyFilter = q.isNotEmpty() ||
+            filter.kind != null ||
+            filter.availableOnly != null ||
+            filter.speedGrade != null
+
+        fun collectExpandableIds(nodes: List<RepoNode>, out: MutableSet<String>) {
+            for (n in nodes) {
+                if (n.kind.isMulti && n.children.isNotEmpty()) {
+                    out.add(n.id)
+                    collectExpandableIds(n.children, out)
+                }
+            }
+        }
+
+        if (!hasAnyFilter) {
+            var allCount = 0
+            fun countAll(n: RepoNode) {
+                allCount++
+                n.children.forEach(::countAll)
+            }
+            roots.forEach(::countAll)
+            val expIds = LinkedHashSet<String>()
+            collectExpandableIds(roots, expIds)
+            return FilteredTreeData(
+                visibleRoots = roots,
+                matchedNodeCount = allCount,
+                keywordMatchedMultiIds = emptySet(),
+                expandableMultiIds = expIds
+            )
+        }
+
+        var matchedCount = 0
+        val keywordExpand = LinkedHashSet<String>()
+
+        fun matchesKind(node: RepoNode): Boolean {
+            val fk = filter.kind ?: return true
+            return if (fk.isMulti) node.kind.isMulti else node.kind == fk
+        }
+
+        fun matchesChildAux(child: RepoNode): Boolean {
+            if (filter.availableOnly != null && child.available != filter.availableOnly) return false
+            if (filter.speedGrade != null && !child.kind.isMulti && child.speedGrade != filter.speedGrade) return false
+            return true
+        }
+
+        fun filterPreservedSubtree(node: RepoNode): RepoNode? {
+            if (!matchesChildAux(node)) return null
+            if (!node.kind.isMulti || node.children.isEmpty()) return node
+            val kids = node.children.mapNotNull(::filterPreservedSubtree)
+            return node.copy(children = kids)
+        }
+
+        fun matchesSelf(node: RepoNode): Boolean {
+            if (q.isNotEmpty()) {
+                val hay = "${node.name} ${node.url} ${node.note}".lowercase(Locale.ROOT)
+                if (!hay.contains(q)) return false
+            }
+            if (!matchesKind(node)) return false
+            if (filter.availableOnly != null && node.available != filter.availableOnly) return false
+            if (filter.speedGrade != null) {
+                if (node.kind.isMulti || node.speedGrade != filter.speedGrade) return false
+            }
+            return true
+        }
+
+        fun filterNode(node: RepoNode): RepoNode? {
+            val filteredKids = node.children.mapNotNull(::filterNode)
+            val selfOk = matchesSelf(node)
+            if (selfOk) matchedCount++
+
+            return when {
+                filteredKids.isNotEmpty() -> {
+                    if (q.isNotEmpty()) {
+                        keywordExpand.add(node.id)
+                    }
+                    node.copy(children = filteredKids)
+                }
+                selfOk && node.kind.isMulti && node.children.isNotEmpty() -> {
+                    // 多仓自身命中（例如切换「多仓」标签或搜索多仓名称）：保留符合可用性/测速的子仓以供手动展开和收起
+                    val subKids = node.children.mapNotNull(::filterPreservedSubtree)
+                    node.copy(children = subKids)
+                }
+                selfOk -> node.copy(children = emptyList())
+                else -> null
+            }
+        }
+
+        val visible = roots.mapNotNull(::filterNode)
+        val expIds = LinkedHashSet<String>()
+        collectExpandableIds(visible, expIds)
+        return FilteredTreeData(
+            visibleRoots = visible,
+            matchedNodeCount = matchedCount,
+            keywordMatchedMultiIds = keywordExpand,
+            expandableMultiIds = expIds
+        )
+    }
+
+    fun flattenVisibleNodes(visibleRoots: List<RepoNode>, expandedIds: Set<String>): List<RepoNode> {
+        val out = ArrayList<RepoNode>(visibleRoots.size * 3)
+        fun walk(node: RepoNode) {
+            out.add(node)
+            if (node.kind.isMulti && node.children.isNotEmpty() && node.id in expandedIds) {
+                node.children.forEach(::walk)
+            }
+        }
+        visibleRoots.forEach(::walk)
+        return out
+    }
+}
 
 @OptIn(FlowPreview::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -158,9 +280,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val filteredTree: StateFlow<FilteredTreeData> = combine(
         _roots,
-        _filterState.debounce { f -> if (f.keyword.isEmpty()) 0L else 180L }
+        _filterState.debounce { f -> if (f.keyword.isEmpty()) 0L else 120L }
     ) { roots, filter ->
-        computeFilteredTree(roots, filter)
+        VodTreeFilter.computeFilteredTree(roots, filter)
     }
         .flowOn(threadPoolManager.cpuParseDispatcher)
         .stateIn(
@@ -209,7 +331,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ==================== 影视源筛选与树交互 ====================
     fun updateKeyword(keyword: String) {
-        _filterState.value = _filterState.value.copy(keyword = keyword)
+        val nextFilter = _filterState.value.copy(keyword = keyword)
+        _filterState.value = nextFilter
+        val trimmed = keyword.trim()
+        if (trimmed.isEmpty()) {
+            _expandedNodeIds.value = emptySet()
+        } else {
+            // 仅在输入搜索词瞬间一次性展开命中子节点的父级多仓；后续用户可自由点击卡片或「全部收起/展开」
+            viewModelScope.launch(threadPoolManager.cpuParseDispatcher) {
+                val computed = VodTreeFilter.computeFilteredTree(_roots.value, nextFilter)
+                _expandedNodeIds.value = computed.keywordMatchedMultiIds
+            }
+        }
     }
 
     fun updateKindFilter(kind: RepoKind?) {
@@ -234,14 +367,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _expandedNodeIds.value = emptySet()
             return
         }
-        val allMultiIds = HashSet<String>()
+        val allMultiIds = LinkedHashSet<String>()
         fun collect(node: RepoNode) {
-            if (node.kind.isMulti && node.children.isNotEmpty()) {
-                allMultiIds.add(node.id)
+            if (node.kind.isMulti) {
+                if (node.children.isNotEmpty()) {
+                    allMultiIds.add(node.id)
+                }
                 node.children.forEach(::collect)
             }
         }
         _roots.value.forEach(::collect)
+        filteredTree.value.visibleRoots.forEach(::collect)
         _expandedNodeIds.value = allMultiIds
     }
 
@@ -343,7 +479,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _roots.value = output.roots
                     _exportedConfig.value = output.exportedConfig
                     _statistics.value = output.statistics
-                    // V3.0 特性：每次扫描完成后自动默认切回「可用」筛选，随后保留用户手动切换状态
+                    // V3.0 特性：每次扫描完成后自动默认切回「可用」筛选，默认折叠多仓（支持点击或全部展开/收起）
+                    _expandedNodeIds.value = emptySet()
                     _filterState.value = FilterState(availableOnly = true)
                     repository.saveScanOutput(output)
                     _activeTab.value = AppTab.VOD_RESULT
@@ -614,6 +751,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _roots.value = RepoTreeSorter.orderTree(snap.roots)
                 _exportedConfig.value = snap.exportedConfig
                 _statistics.value = snap.statistics
+                _expandedNodeIds.value = emptySet()
                 _filterState.value = FilterState(availableOnly = true)
                 _activeTab.value = AppTab.VOD_RESULT
                 emitToast("已恢复影视源验证记录")
@@ -800,59 +938,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun emitToast(msg: String) {
         _snackbarEvents.tryEmit(msg)
-    }
-
-    private fun computeFilteredTree(roots: List<RepoNode>, filter: FilterState): FilteredTreeData {
-        val q = filter.keyword.trim().lowercase(Locale.ROOT)
-        val hasAnyFilter = q.isNotEmpty() ||
-            filter.kind != null ||
-            filter.availableOnly != null ||
-            filter.speedGrade != null
-
-        if (!hasAnyFilter) {
-            var allCount = 0
-            fun countAll(n: RepoNode) {
-                allCount++
-                n.children.forEach(::countAll)
-            }
-            roots.forEach(::countAll)
-            return FilteredTreeData(visibleRoots = roots, matchedNodeCount = allCount)
-        }
-
-        var matchedCount = 0
-        val autoExpand = HashSet<String>()
-
-        fun matchesSelf(node: RepoNode): Boolean {
-            if (q.isNotEmpty()) {
-                val hay = "${node.name} ${node.url} ${node.note}".lowercase(Locale.ROOT)
-                if (!hay.contains(q)) return false
-            }
-            if (filter.kind != null && node.kind != filter.kind) return false
-            if (filter.availableOnly != null && node.available != filter.availableOnly) return false
-            if (filter.speedGrade != null && node.speedGrade != filter.speedGrade) return false
-            return true
-        }
-
-        fun filterNode(node: RepoNode): RepoNode? {
-            val filteredKids = node.children.mapNotNull(::filterNode)
-            val selfOk = matchesSelf(node)
-            if (selfOk) matchedCount++
-
-            return when {
-                filteredKids.isNotEmpty() -> {
-                    autoExpand.add(node.id)
-                    node.copy(children = filteredKids)
-                }
-                selfOk -> node.copy(children = emptyList())
-                else -> null
-            }
-        }
-
-        val visible = roots.mapNotNull(::filterNode)
-        return FilteredTreeData(
-            visibleRoots = visible,
-            matchedNodeCount = matchedCount,
-            autoExpandedIds = autoExpand
-        )
     }
 }

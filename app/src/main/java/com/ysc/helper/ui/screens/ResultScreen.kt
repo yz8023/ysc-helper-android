@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,6 +22,8 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -42,12 +45,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ysc.helper.model.FilterState
 import com.ysc.helper.model.RepoKind
-import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.ui.components.RepoTreeCard
 import com.ysc.helper.ui.theme.StatusOkGreen
 import com.ysc.helper.viewmodel.FilteredTreeData
+import com.ysc.helper.viewmodel.VodTreeFilter
 
 @Composable
 fun ResultScreen(
@@ -65,21 +68,14 @@ fun ResultScreen(
     onCopyConfigJson: () -> Unit,
     onCopySingleUrl: (String) -> Unit
 ) {
-    val effectiveExpandedIds = remember(expandedNodeIds, filteredTree.autoExpandedIds) {
-        expandedNodeIds + filteredTree.autoExpandedIds
+    // 严格以用户控制的 expandedNodeIds 作为唯一展开状态数据源，彻底消除筛选态锁定无法收起的问题
+    val flattenedVisibleNodes = remember(filteredTree.visibleRoots, expandedNodeIds) {
+        VodTreeFilter.flattenVisibleNodes(filteredTree.visibleRoots, expandedNodeIds)
     }
 
-    // 仅将当前处于展开状态的节点扁平化送入 LazyColumn，实现真正的 O(可视窗口) 虚拟列表渲染！
-    val flattenedVisibleNodes = remember(filteredTree.visibleRoots, effectiveExpandedIds) {
-        val list = ArrayList<RepoNode>()
-        fun walk(node: RepoNode) {
-            list.add(node)
-            if (node.kind.isMulti && node.id in effectiveExpandedIds) {
-                node.children.forEach(::walk)
-            }
-        }
-        filteredTree.visibleRoots.forEach(::walk)
-        list
+    val totalExpandableCount = filteredTree.expandableMultiIds.size
+    val activeExpandedCount = remember(filteredTree.expandableMultiIds, expandedNodeIds) {
+        filteredTree.expandableMultiIds.count { it in expandedNodeIds }
     }
 
     Column(
@@ -87,7 +83,7 @@ fun ResultScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         // 1. 统计摘要卡片组
         Row(
@@ -117,9 +113,9 @@ fun ResultScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // 2. 搜索框（后台已做 180ms Debounce 防抖）
+        // 2. 搜索框
         OutlinedTextField(
             value = filterState.keyword,
             onValueChange = onKeywordChange,
@@ -137,9 +133,9 @@ fun ResultScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        // 3. 筛选标签栏
+        // 3. 筛选标签栏 + 多仓展开/收起控制
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -162,13 +158,13 @@ fun ResultScreen(
                 label = { Text("单线路", fontSize = 11.sp) }
             )
             FilterChip(
-                selected = filterState.kind == RepoKind.MULTI_STOREHOUSE,
+                selected = filterState.kind?.isMulti == true,
                 onClick = {
                     onKindFilterChange(
-                        if (filterState.kind == RepoKind.MULTI_STOREHOUSE) null else RepoKind.MULTI_STOREHOUSE
+                        if (filterState.kind?.isMulti == true) null else RepoKind.MULTI_STOREHOUSE
                     )
                 },
-                label = { Text("多仓(store)", fontSize = 11.sp) }
+                label = { Text("多仓", fontSize = 11.sp) }
             )
             FilterChip(
                 selected = filterState.speedGrade == SpeedGrade.FAST,
@@ -187,38 +183,55 @@ fun ResultScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "匹配 ${filteredTree.matchedNodeCount} 条",
+                text = if (totalExpandableCount > 0) {
+                    "匹配 ${filteredTree.matchedNodeCount} · 展开 $activeExpandedCount/$totalExpandableCount"
+                } else {
+                    "匹配 ${filteredTree.matchedNodeCount} 条"
+                },
                 fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
             )
-            TextButton(onClick = { onExpandOrCollapseAll(true) }) {
+            TextButton(
+                onClick = { onExpandOrCollapseAll(true) },
+                enabled = totalExpandableCount > 0 && activeExpandedCount < totalExpandableCount,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Icon(Icons.Default.UnfoldMore, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(2.dp))
                 Text("全部展开", fontSize = 11.sp)
             }
-            TextButton(onClick = { onExpandOrCollapseAll(false) }) {
+            TextButton(
+                onClick = { onExpandOrCollapseAll(false) },
+                enabled = activeExpandedCount > 0,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Icon(Icons.Default.UnfoldLess, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(2.dp))
                 Text("全部收起", fontSize = 11.sp)
             }
+
             Spacer(modifier = Modifier.weight(1f))
 
             OutlinedButton(
                 onClick = onCopyConfigJson,
                 enabled = statistics.exportableUniqueCount > 0,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null)
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("复制JSON", fontSize = 12.sp)
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("复制JSON", fontSize = 11.sp)
             }
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(5.dp))
 
             Button(
                 onClick = onExportSaveFile,
                 enabled = statistics.exportableUniqueCount > 0,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
             ) {
-                Icon(Icons.Default.Download, contentDescription = null)
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("导出配置", fontSize = 12.sp)
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("导出", fontSize = 11.sp)
             }
         }
 
@@ -252,7 +265,7 @@ fun ResultScreen(
                 ) { node ->
                     RepoTreeCard(
                         node = node,
-                        isExpanded = node.id in effectiveExpandedIds,
+                        isExpanded = node.id in expandedNodeIds,
                         onToggleExpand = onToggleNodeExpand,
                         onCopyUrl = onCopySingleUrl
                     )

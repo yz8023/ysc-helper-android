@@ -1,5 +1,6 @@
 package com.ysc.helper.ui.screens
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -72,38 +73,19 @@ fun MainScreen(
         }
     }
 
-    // 内置原生直播试播器浮层（支持同台多源秒切、上下换台、解码分辨率显示与横竖屏全屏）
-    playingLiveItem?.let { currentPlay ->
-        val backups = remember(currentPlay, liveSnapshot) {
-            viewModel.getSameChannelBackups(currentPlay)
-        }
-        LivePlayerDialog(
-            currentItem = currentPlay,
-            sameChannelBackups = backups,
-            isSelectedForExport = currentPlay.url in selectedLiveUrls,
-            onSwitchStream = viewModel::playLiveChannel,
-            onPrevChannel = { viewModel.stepLivePlayerChannel(-1) },
-            onNextChannel = { viewModel.stepLivePlayerChannel(1) },
-            onToggleSelectForExport = {
-                viewModel.toggleLiveChannelSelected(currentPlay.groupName, currentPlay.url)
-            },
-            onCopyUrl = { url -> onCopyToClipboard("ysc_stream_url", url) },
-            onDismiss = viewModel::closeLivePlayer
-        )
-    }
-
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text(
-                            text = "影视仓接口助手 V3.1",
+                            text = "影视仓接口助手 V3.2",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp
                         )
                         Text(
-                            text = "原生正式版 · 64路极速流测 / 内置直播播放器 / 局域网TV推送",
+                            text = "原生正式版 · 64路极速流测 / 影院级全屏直播 / 局域网TV推送",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -242,6 +224,28 @@ fun MainScreen(
                     onClearAll = viewModel::clearAllHistory
                 )
             }
+        }
+    }
+
+        // V3.2 影院级全窗口原生直播引擎（顶层全屏挂载：支持无重建真全屏沉浸、OSD手势调光调音与竖屏边看边换台）
+        playingLiveItem?.let { currentPlay ->
+            val backups = remember(currentPlay, liveSnapshot) {
+                viewModel.getSameChannelBackups(currentPlay)
+            }
+            LivePlayerDialog(
+                currentItem = currentPlay,
+                sameChannelBackups = backups,
+                allGroups = liveSnapshot?.groups.orEmpty(),
+                isSelectedForExport = currentPlay.url in selectedLiveUrls,
+                onSwitchStream = viewModel::playLiveChannel,
+                onPrevChannel = { viewModel.stepLivePlayerChannel(-1) },
+                onNextChannel = { viewModel.stepLivePlayerChannel(1) },
+                onToggleSelectForExport = {
+                    viewModel.toggleLiveChannelSelected(currentPlay.groupName, currentPlay.url)
+                },
+                onCopyUrl = { url -> onCopyToClipboard("ysc_stream_url", url) },
+                onDismiss = viewModel::closeLivePlayer
+            )
         }
     }
 }

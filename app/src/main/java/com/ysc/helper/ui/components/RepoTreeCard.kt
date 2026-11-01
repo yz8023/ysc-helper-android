@@ -1,5 +1,6 @@
 package com.ysc.helper.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -66,6 +67,11 @@ fun RepoTreeCard(
                 if (canExpand) Modifier.clickable { onToggleExpand(node.id) } else Modifier
             ),
         shape = RoundedCornerShape(12.dp),
+        border = if (canExpand && isExpanded) {
+            BorderStroke(1.dp, AccentPurple.copy(alpha = 0.45f))
+        } else {
+            null
+        },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
@@ -75,13 +81,30 @@ fun RepoTreeCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (canExpand) {
-                    Icon(
-                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = if (isExpanded) "收起子仓" else "展开子仓",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = AccentPurple.copy(alpha = if (isExpanded) 0.22f else 0.12f),
+                        modifier = Modifier.clickable { onToggleExpand(node.id) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (isExpanded) "收起子仓" else "展开子仓",
+                                tint = AccentPurple,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (isExpanded) "收起" else "展开(${node.children.size})",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AccentPurple
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
 
                 Text(
