@@ -17,9 +17,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ysc.helper.model.LanShareState
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
@@ -55,6 +58,7 @@ import com.ysc.helper.model.ThreadPoolTelemetry
 import com.ysc.helper.ui.components.ThreadPoolMonitorCard
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.StatusBadRed
+import com.ysc.helper.ui.theme.StatusOkGreen
 import kotlin.math.roundToInt
 
 @Composable
@@ -66,13 +70,16 @@ fun TaskScreen(
     telemetry: ThreadPoolTelemetry,
     settings: ProbeSettings,
     customSeeds: List<SeedLine>,
+    lanShareState: LanShareState,
     onBatchInputChange: (String) -> Unit,
     onStartFullScan: () -> Unit,
     onStartGivenInputScan: () -> Unit,
     onCancelScan: () -> Unit,
     onUpdateSettings: (ProbeSettings) -> Unit,
     onAddCustomSeed: (name: String, url: String, probeNow: Boolean) -> Unit,
-    onRemoveCustomSeed: (url: String) -> Unit
+    onRemoveCustomSeed: (url: String) -> Unit,
+    onToggleLanShare: () -> Unit,
+    onCopyUrl: (String) -> Unit
 ) {
     var customName by rememberSaveable { mutableStateOf("") }
     var customUrl by rememberSaveable { mutableStateOf("") }
@@ -257,10 +264,11 @@ fun TaskScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("全局并发工作线程数", fontSize = 13.sp)
+                    Text("全局并发线程数（直播流自动 2x 加速）", fontSize = 13.sp)
+                    val liveThreads = (settings.maxConcurrency * 2).coerceIn(16, 64)
                     Text(
-                        "${settings.maxConcurrency} 线程",
-                        fontSize = 13.sp,
+                        "${settings.maxConcurrency} 线程 (直播 ${liveThreads} 并发)",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -268,10 +276,10 @@ fun TaskScreen(
                 Slider(
                     value = settings.maxConcurrency.toFloat(),
                     onValueChange = { v ->
-                        onUpdateSettings(settings.copy(maxConcurrency = v.roundToInt().coerceIn(4, 32)))
+                        onUpdateSettings(settings.copy(maxConcurrency = v.roundToInt().coerceIn(4, 64)))
                     },
-                    valueRange = 4f..32f,
-                    steps = 6,
+                    valueRange = 4f..64f,
+                    steps = 14,
                     enabled = !anyBusy
                 )
 
@@ -312,6 +320,88 @@ fun TaskScreen(
                         onCheckedChange = { onUpdateSettings(settings.copy(httpsOnly = it)) },
                         enabled = !anyBusy
                     )
+                }
+            }
+        }
+
+        // 4.5 V3.1 新增：局域网一键推送电视 / 盒子订阅服务（免 U 盘隔空同步）
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            Icons.Default.WifiTethering,
+                            contentDescription = null,
+                            tint = if (lanShareState.running) StatusOkGreen else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column {
+                            Text(
+                                text = "局域网一键推送电视 / 盒子",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (lanShareState.running) {
+                                    "服务运行中 · 电视已拉取 ${lanShareState.requestCount} 次"
+                                } else {
+                                    "开启后同一 Wi-Fi 下电视影视仓直接填短链接免 U 盘订阅"
+                                },
+                                fontSize = 11.sp,
+                                color = if (lanShareState.running) StatusOkGreen else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = lanShareState.running,
+                        onCheckedChange = { onToggleLanShare() }
+                    )
+                }
+
+                if (lanShareState.running) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    listOf(
+                        "影视多仓订阅" to lanShareState.vodUrl,
+                        "直播源 M3U" to lanShareState.liveM3uUrl,
+                        "直播源 TXT" to lanShareState.liveTxtUrl
+                    ).forEach { (label, url) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$label：",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = url,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onCopyUrl(url) },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "复制", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
                 }
             }
         }

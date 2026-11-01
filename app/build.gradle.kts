@@ -14,8 +14,8 @@ android {
         applicationId = "com.ysc.helper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 300
-        versionName = "3.0.0-native"
+        versionCode = 310
+        versionName = "3.1.0-native"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -74,6 +74,13 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.all {
+            it.maxHeapSize = "192m"
+            it.jvmArgs("-XX:MaxMetaspaceSize=128m", "-XX:+UseSerialGC")
+        }
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -107,6 +114,11 @@ dependencies {
 
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.datastore.preferences)
+
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.androidx.media3.ui)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

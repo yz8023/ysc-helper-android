@@ -9,7 +9,9 @@ import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.live.LivePlaylistParser
 import com.ysc.helper.model.ExportedUrlsConfig
 import com.ysc.helper.model.FilterState
+import com.ysc.helper.model.LanShareState
 import com.ysc.helper.model.LiveChannelGroup
+import com.ysc.helper.model.LiveChannelItem
 import com.ysc.helper.model.LiveScanSnapshot
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoKind
@@ -21,6 +23,8 @@ import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SeedLine
 import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.model.ThreadPoolTelemetry
+import com.ysc.helper.network.LocalLanShareServer
+import com.ysc.helper.network.NetworkCapabilityDetector
 import com.ysc.helper.parser.TvBoxPayloadParser
 import com.ysc.helper.security.UrlSecurityValidator
 import kotlinx.coroutines.CancellationException
@@ -122,6 +126,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _liveOnlyAvailable = MutableStateFlow(false)
     val liveOnlyAvailable: StateFlow<Boolean> = _liveOnlyAvailable.asStateFlow()
+
+    private val _playingLiveItem = MutableStateFlow<LiveChannelItem?>(null)
+    val playingLiveItem: StateFlow<LiveChannelItem?> = _playingLiveItem.asStateFlow()
+
+    private val _lanShareState = MutableStateFlow(LanShareState())
+    val lanShareState: StateFlow<LanShareState> = _lanShareState.asStateFlow()
+
+    private var lanShareServer: LocalLanShareServer? = null
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
@@ -401,13 +413,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     settings = currentSettings,
                     onProgress = { prog ->
                         _liveProgress.value = prog
+                    },
+                    onIncrementalSnapshot = { interim ->
+                        _liveSnapshot.value = interim
+                        if (_expandedLiveGroups.value.isEmpty() && interim.groups.isNotEmpty()) {
+                            _expandedLiveGroups.value = interim.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                        }
                     }
                 )
 
                 if (snapshot.groups.isNotEmpty() || snapshot.probedCount > 0) {
                     _liveSnapshot.value = snapshot
-                    // V3.0 特性：默认展开前 2 个频道分组（央视频道、卫视频道）
-                    _expandedLiveGroups.value = snapshot.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                    if (_expandedLiveGroups.value.isEmpty()) {
+                        _expandedLiveGroups.value = snapshot.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                    }
                     _selectedLiveUrls.value = emptySet()
                     _bestActiveGroups.value = emptySet()
                     repository.saveLiveSnapshot(snapshot, cancelled = snapshot.incompleteCount > 0)
@@ -416,7 +435,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (snapshot.incompleteCount > 0) {
                     emitToast("已停止抓取，已保留 ${snapshot.availableCount} 个可用直播频道")
                 } else {
-                    emitToast("发现 ${snapshot.availableCount} 个可用直播频道（央视 ${snapshot.cctvAvailableCount} 个）")
+                    emitToast("极速完成 (${snapshot.durationMs / 1000}s)：可用 ${snapshot.availableCount} 路（央视 ${snapshot.cctvAvailableCount} 路）")
                 }
             } catch (_: CancellationException) {
                 httpClient.cancelAllCalls()
@@ -646,6 +665,113 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = _exportedConfig.value ?: return null
         if (cfg.urls.isEmpty()) return null
         return repository.formatExportConfigJson(cfg)
+    }
+
+    // ==================== V3.1 内置直播源即点即播与同台秒切 ====================
+    fun playLiveChannel(item: LiveChannelItem) {
+        _playingLiveItem.value = item
+    }
+
+    fun closeLivePlayer() {
+        _playingLiveItem.value = null
+    }
+
+    fun getSameChannelBackups(item: LiveChannelItem): List<LiveChannelItem> {
+        val snap = _liveSnapshot.value ?: return listOf(item)
+        val key = item.canonicalKey.ifBlank { item.name }
+        val matches = snap.groups
+            .asSequence()
+            .flatMap { it.items.asSequence() }
+            .filter { it.ok && (it.canonicalKey.ifBlank { it.name }) == key }
+            .toList()
+        return if (matches.isEmpty()) listOf(item) else matches
+    }
+
+    fun stepLivePlayerChannel(delta: Int) {
+        val cur = _playingLiveItem.value ?: return
+        val snap = _liveSnapshot.value ?: return
+        // 按每个标准频道取首条可用源组成换台序列，确保按「上一台/下一台」不会停留在同台重复源上
+        val uniqueChannels = LinkedHashMap<String, LiveChannelItem>()
+        for (grp in snap.groups) {
+            for (ch in grp.items) {
+                if (ch.ok) {
+                    uniqueChannels.putIfAbsent(ch.canonicalKey.ifBlank { ch.name }, ch)
+                }
+            }
+        }
+        val list = uniqueChannels.values.toList()
+        if (list.isEmpty()) return
+        val curKey = cur.canonicalKey.ifBlank { cur.name }
+        val idx = list.indexOfFirst { (it.canonicalKey.ifBlank { it.name }) == curKey }.coerceAtLeast(0)
+        val nextIdx = (idx + delta + list.size) % list.size
+        _playingLiveItem.value = list[nextIdx]
+    }
+
+    // ==================== V3.1 局域网一键推送电视/盒子订阅服务 ====================
+    fun toggleLanShareServer() {
+        val existing = lanShareServer
+        if (existing != null && existing.isRunning()) {
+            existing.stop()
+            lanShareServer = null
+            _lanShareState.value = LanShareState(running = false)
+            emitToast("已关闭局域网电视订阅服务")
+            return
+        }
+
+        val ip = NetworkCapabilityDetector.findLocalLanIpv4()
+        if (ip.isNullOrBlank()) {
+            emitToast("未检测到局域网 Wi-Fi / 以太网 IP，请先连接路由器")
+            return
+        }
+
+        val server = LocalLanShareServer(
+            vodJsonProvider = {
+                getExportConfigJsonOrNull() ?: """{"urls":[]}"""
+            },
+            liveM3uProvider = {
+                getExportM3uOrNull() ?: run {
+                    val snap = _liveSnapshot.value ?: return@run "#EXTM3U\n"
+                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) {
+                        LivePlaylistParser.selectOptimalUrlsForGroup(it)
+                    }
+                    LivePlaylistParser.buildM3uPlaylist(snap.groups, autoBest)
+                }
+            },
+            liveTxtProvider = {
+                getExportTvBoxTxtOrNull() ?: run {
+                    val snap = _liveSnapshot.value ?: return@run ""
+                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) {
+                        LivePlaylistParser.selectOptimalUrlsForGroup(it)
+                    }
+                    LivePlaylistParser.buildTvBoxTxtPlaylist(snap.groups, autoBest)
+                }
+            },
+            onRequestServed = { count ->
+                _lanShareState.value = _lanShareState.value.copy(requestCount = count)
+            }
+        )
+
+        server.start(preferredPort = 9898)
+            .onSuccess { port ->
+                lanShareServer = server
+                _lanShareState.value = LanShareState(
+                    running = true,
+                    ipAddress = ip,
+                    port = port,
+                    requestCount = 0
+                )
+                emitToast("局域网订阅已开启：http://$ip:$port")
+            }
+            .onFailure { err ->
+                _lanShareState.value = LanShareState(running = false, error = err.message.orEmpty())
+                emitToast("启动局域网订阅失败：${err.message}")
+            }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        lanShareServer?.stop()
+        lanShareServer = null
     }
 
     private fun startTelemetryTicker() {

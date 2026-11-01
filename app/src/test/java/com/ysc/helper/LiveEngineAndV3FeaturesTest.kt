@@ -118,7 +118,8 @@ class LiveEngineAndV3FeaturesTest {
                 LiveChannelItem(
                     id = "1", name = "CCTV-1 综合", canonicalKey = "CCTV-1",
                     url = "https://hd.example.com/1.m3u8", groupName = "央视频道",
-                    ok = true, quality = "1080P", bitrateKbps = 6000, ttfbMs = 120
+                    ok = true, quality = "1080P", bitrateKbps = 6000, ttfbMs = 120,
+                    logoUrl = "https://logo.example.com/cctv1.png"
                 ),
                 LiveChannelItem(
                     id = "2", name = "CCTV-2 财经", canonicalKey = "CCTV-2",
@@ -130,7 +131,8 @@ class LiveEngineAndV3FeaturesTest {
         val selected = setOf("https://hd.example.com/1.m3u8")
 
         val m3u = LivePlaylistParser.buildM3uPlaylist(listOf(group), selected)
-        assertTrue(m3u.startsWith("#EXTM3U\n"))
+        assertTrue(m3u.startsWith("#EXTM3U x-tvg-url="))
+        assertTrue(m3u.contains("tvg-logo=\"https://logo.example.com/cctv1.png\""))
         assertTrue(m3u.contains("group-title=\"央视频道\",CCTV-1 综合"))
         assertTrue(m3u.contains("https://hd.example.com/1.m3u8"))
         assertFalse(m3u.contains("https://hd.example.com/2.m3u8"))
@@ -342,5 +344,50 @@ class LiveEngineAndV3FeaturesTest {
         val encoded = json.encodeToString(com.ysc.helper.model.LiveScanSnapshot.serializer(), snap)
         val decoded = json.decodeFromString(com.ysc.helper.model.LiveScanSnapshot.serializer(), encoded)
         assertEquals(snap, decoded)
+    }
+
+    @Test
+    fun `HostCircuitBreaker trips after consecutive failures on dead host but spares hosts with prior success`() {
+        val cb = LiveStreamProbeEngine.HostCircuitBreaker(failureThreshold = 4)
+        val deadHost = "dead.iptv.example.com:8080"
+        val healthyHost = "good.iptv.example.com:80"
+
+        repeat(3) { cb.record(deadHost, ok = false) }
+        assertFalse(cb.isTripped(deadHost))
+        cb.record(deadHost, ok = false)
+        assertTrue(cb.isTripped(deadHost))
+
+        cb.record(healthyHost, ok = true)
+        repeat(10) { cb.record(healthyHost, ok = false) }
+        assertFalse(cb.isTripped(healthyHost))
+    }
+
+    @Test
+    fun `NetworkCapabilityDetector identifies literal IPv6 stream URLs accurately`() {
+        assertTrue(com.ysc.helper.network.NetworkCapabilityDetector.isLiteralIpv6Url("http://[2409:8087:7000:20::1]:6610/cctv1.m3u8"))
+        assertFalse(com.ysc.helper.network.NetworkCapabilityDetector.isLiteralIpv6Url("https://live.fanmingming.com/tv/m3u/ipv6.m3u"))
+    }
+
+    @Test
+    fun `LocalLanShareServer serves VOD JSON and Live M3U endpoints over HTTP`() {
+        var count = 0
+        val server = com.ysc.helper.network.LocalLanShareServer(
+            vodJsonProvider = { """{"urls":[{"name":"测试源","url":"https://a.com/1.json"}]}""" },
+            liveM3uProvider = { "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttps://a.com/1.m3u8\n" },
+            liveTxtProvider = { "央视频道,#genre#\nCCTV-1,https://a.com/1.m3u8\n" },
+            onRequestServed = { count = it }
+        )
+
+        val port = server.start(preferredPort = 0).getOrThrow()
+        try {
+            val vodResp = java.net.URL("http://127.0.0.1:$port/vod.json").readText(StandardCharsets.UTF_8)
+            assertTrue(vodResp.contains("测试源"))
+
+            val m3uResp = java.net.URL("http://127.0.0.1:$port/live.m3u").readText(StandardCharsets.UTF_8)
+            assertTrue(m3uResp.contains("#EXTM3U"))
+            assertEquals(2, count)
+        } finally {
+            server.stop()
+        }
     }
 }

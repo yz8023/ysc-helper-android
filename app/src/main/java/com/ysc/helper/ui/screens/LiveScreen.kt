@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
@@ -56,7 +57,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ysc.helper.model.LiveChannelGroup
 import com.ysc.helper.model.LiveChannelItem
+import com.ysc.helper.model.LiveProbeMode
 import com.ysc.helper.model.LiveScanSnapshot
+import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.ui.theme.AccentPurple
@@ -93,6 +96,7 @@ fun LiveScreen(
     isLiveRunning: Boolean,
     isVodRunning: Boolean,
     liveProgress: ScanProgress,
+    settings: ProbeSettings,
     snapshot: LiveScanSnapshot?,
     expandedGroups: Set<String>,
     selectedUrls: Set<String>,
@@ -101,6 +105,7 @@ fun LiveScreen(
     onlyAvailable: Boolean,
     onStartLiveScan: () -> Unit,
     onCancelLiveScan: () -> Unit,
+    onUpdateSettings: (ProbeSettings) -> Unit,
     onKeywordChange: (String) -> Unit,
     onToggleOnlyAvailable: () -> Unit,
     onToggleGroupExpand: (String) -> Unit,
@@ -113,6 +118,7 @@ fun LiveScreen(
     onExportM3uFile: () -> Unit,
     onCopyM3uText: () -> Unit,
     onCopyTxtText: () -> Unit,
+    onPlayChannel: (LiveChannelItem) -> Unit,
     onCopyStreamUrl: (String) -> Unit
 ) {
     val q = keyword.trim().lowercase(Locale.ROOT)
@@ -246,8 +252,33 @@ fun LiveScreen(
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LiveProbeMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = settings.liveProbeMode == mode,
+                                    onClick = { onUpdateSettings(settings.copy(liveProbeMode = mode)) },
+                                    label = { Text(mode.label, fontSize = 11.sp) },
+                                    enabled = !isLiveRunning
+                                )
+                            }
+                            FilterChip(
+                                selected = settings.skipUnreachableIpv6,
+                                onClick = {
+                                    onUpdateSettings(settings.copy(skipUnreachableIpv6 = !settings.skipUnreachableIpv6))
+                                },
+                                label = { Text("无IPv6时快跳", fontSize = 11.sp) },
+                                enabled = !isLiveRunning
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val liveThreads = (settings.maxConcurrency * 2).coerceIn(16, 64)
                         Text(
-                            text = "自动抓取公开 IPTV 列表并多线程实测 HLS / FLV / TS 视频流首包延迟与码率，支持按分组一键「选择最优」去重导出。",
+                            text = "当前并发：$liveThreads 路真流流水线（${settings.liveProbeMode.desc}），点右侧「▶」可直接内嵌试播换源。",
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
@@ -306,8 +337,9 @@ fun LiveScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val incNote = if (snapshot.incompleteCount > 0) " · ${snapshot.incompleteCount} 未测" else ""
+                            val skipNote = if (snapshot.skippedSmartCount > 0) " · 智跳 ${snapshot.skippedSmartCount}" else ""
                             Text(
-                                text = "实测 ${snapshot.probedCount} 条 · 源 ${snapshot.listsOk}/${snapshot.listsTotal} 成功$incNote",
+                                text = "实测 ${snapshot.probedCount} 条 · 源 ${snapshot.listsOk}/${snapshot.listsTotal}$skipNote$incNote",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                                 modifier = Modifier.weight(1f)
@@ -375,6 +407,7 @@ fun LiveScreen(
                         is LiveRowEntry.ChannelRow -> LiveChannelItemRow(
                             row = entry,
                             onToggleCheck = { onToggleChannelSelected(entry.groupName, entry.item.url) },
+                            onPlay = { onPlayChannel(entry.item) },
                             onCopyUrl = { onCopyStreamUrl(entry.item.url) }
                         )
                     }
@@ -546,6 +579,7 @@ private fun LiveGroupHeaderCard(
 private fun LiveChannelItemRow(
     row: LiveRowEntry.ChannelRow,
     onToggleCheck: () -> Unit,
+    onPlay: () -> Unit,
     onCopyUrl: () -> Unit
 ) {
     val item = row.item
@@ -650,6 +684,33 @@ private fun LiveChannelItemRow(
 
             Spacer(modifier = Modifier.width(6.dp))
 
+            if (item.ok) {
+                Surface(
+                    onClick = onPlay,
+                    shape = RoundedCornerShape(6.dp),
+                    color = PrimaryBlue
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "试播",
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "播放",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+
             Surface(
                 onClick = onCopyUrl,
                 shape = RoundedCornerShape(6.dp),
@@ -658,7 +719,7 @@ private fun LiveChannelItemRow(
                 Text(
                     text = "复制",
                     fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
                 )
             }
         }

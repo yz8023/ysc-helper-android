@@ -14,14 +14,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 原生多线程池调度管理器：
- * 彻底替代旧版 WebView 单线程 JS 事件循环，采用三层物理隔离线程池：
- * 1. scrapeExecutor   — 聚合页并发爬虫线程池
- * 2. probeIoExecutor  — 线路探测与测速并发协调线程池（支持运行时动态调整并发线程数 4~32）
- * 3. cpuParseExecutor — CPU 密集型解析池（专职处理词法注释剥离、Base64/图片隐写提取、AES-128 解密与正则匹配）
- * 4. networkDispatcherExecutor — OkHttp 底层异步 Socket 读写线程池
+ * V3.1 高吞吐四层物理隔离线程池调度管理器：
+ * 1. scrapeExecutor   — 聚合页与直播订阅列表并发拉取线程池（支持 16 路并发拉取）
+ * 2. probeIoExecutor  — 线路探测与直播流测速协调线程池（支持运行时动态调整并发线程数 4~64）
+ * 3. cpuParseExecutor — CPU 密集型解析池（词法剥离、M3U/TXT 百万字符解析、图片隐写与 AES 解密）
+ * 4. networkDispatcherExecutor — OkHttp 高并发异步 Socket 读写池（最高 256 线程 + CallerRuns 兜底防拒绝）
  */
-class ThreadPoolManager(initialConcurrency: Int = 16) : Closeable {
+class ThreadPoolManager(initialConcurrency: Int = 24) : Closeable {
 
     private val activeScrapeCount = AtomicInteger(0)
     private val activeProbeIoCount = AtomicInteger(0)
@@ -29,15 +28,15 @@ class ThreadPoolManager(initialConcurrency: Int = 16) : Closeable {
     private val completedTotalCount = AtomicLong(0L)
 
     @Volatile
-    var configuredConcurrency: Int = initialConcurrency.coerceIn(4, 32)
+    var configuredConcurrency: Int = initialConcurrency.coerceIn(4, 64)
         private set
 
     private val cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
-    /** 1. 聚合页抓取专用线程池 */
+    /** 1. 聚合页与直播源列表并发抓取池 */
     val scrapeExecutor: ThreadPoolExecutor = InstrumentedThreadPoolExecutor(
-        corePoolSize = 6,
-        maxPoolSize = 12,
+        corePoolSize = 10,
+        maxPoolSize = 16,
         keepAliveSeconds = 30L,
         workQueue = LinkedBlockingQueue(),
         threadPrefix = "ysc-scrape",
@@ -45,10 +44,10 @@ class ThreadPoolManager(initialConcurrency: Int = 16) : Closeable {
         completedCounter = completedTotalCount
     )
 
-    /** 2. 线路递归探测与测速工作线程池（支持动态扩缩容，协程挂起时不阻塞底层 OS 线程） */
+    /** 2. 线路递归探测与直播流高并发测速池（解锁上限至 64 线程） */
     val probeIoExecutor: ThreadPoolExecutor = InstrumentedThreadPoolExecutor(
         corePoolSize = configuredConcurrency,
-        maxPoolSize = 32,
+        maxPoolSize = 64,
         keepAliveSeconds = 45L,
         workQueue = LinkedBlockingQueue(),
         threadPrefix = "ysc-probe-io",
@@ -56,7 +55,7 @@ class ThreadPoolManager(initialConcurrency: Int = 16) : Closeable {
         completedCounter = completedTotalCount
     )
 
-    /** 3. CPU 密集型 JSON/AES/Stego/Regex 解析线程池（严格绑定 CPU 核心数避免上下文切换抖动） */
+    /** 3. CPU 密集型解析池 */
     val cpuParseExecutor: ThreadPoolExecutor = InstrumentedThreadPoolExecutor(
         corePoolSize = cpuCores,
         maxPoolSize = cpuCores,
@@ -67,26 +66,24 @@ class ThreadPoolManager(initialConcurrency: Int = 16) : Closeable {
         completedCounter = completedTotalCount
     )
 
-    /** 4. OkHttp 异步网络 I/O 分发池 */
+    /** 4. OkHttp 异步网络 I/O 分发池（扩容至 256 线程并附带 CallerRunsPolicy，杜绝高并发直播流采样时触发拒绝异常） */
     val networkDispatcherExecutor: ExecutorService = ThreadPoolExecutor(
-        4,
-        64,
+        8,
+        256,
         60L,
         TimeUnit.SECONDS,
         SynchronousQueue(),
-        namedThreadFactory("ysc-okhttp-net")
+        namedThreadFactory("ysc-okhttp-net"),
+        ThreadPoolExecutor.CallerRunsPolicy()
     )
 
     val scrapeDispatcher: CoroutineDispatcher = scrapeExecutor.asCoroutineDispatcher()
     val probeIoDispatcher: CoroutineDispatcher = probeIoExecutor.asCoroutineDispatcher()
     val cpuParseDispatcher: CoroutineDispatcher = cpuParseExecutor.asCoroutineDispatcher()
 
-    /**
-     * 运行时动态调整探测并发度（注意：JDK ThreadPoolExecutor 要求调大时先调 maximumPoolSize 再调 corePoolSize）
-     */
     @Synchronized
     fun updateConcurrency(newConcurrency: Int) {
-        val target = newConcurrency.coerceIn(4, 32)
+        val target = newConcurrency.coerceIn(4, 64)
         configuredConcurrency = target
         if (target > probeIoExecutor.maximumPoolSize) {
             probeIoExecutor.maximumPoolSize = target

@@ -38,6 +38,8 @@ class RepoScanRepository(
         private val KEY_CONCURRENCY = intPreferencesKey("max_concurrency")
         private val KEY_SAMPLES = intPreferencesKey("speed_samples")
         private val KEY_HTTPS_ONLY = booleanPreferencesKey("https_only")
+        private val KEY_LIVE_MODE = stringPreferencesKey("live_probe_mode")
+        private val KEY_SKIP_IPV6 = booleanPreferencesKey("skip_unreachable_ipv6")
         private val KEY_CUSTOM_SEEDS = stringPreferencesKey("custom_seeds_json")
         private val KEY_BATCH_INPUT = stringPreferencesKey("batch_input_text")
         private val KEY_DISCOVERED_LIVES = stringPreferencesKey("discovered_lives_json")
@@ -67,10 +69,18 @@ class RepoScanRepository(
     val historyFlow: Flow<List<ScanHistoryEntity>> = historyDao.observeAll()
 
     val settingsFlow: Flow<ProbeSettings> = appContext.dataStore.data.map { prefs ->
+        val modeStr = prefs[KEY_LIVE_MODE]
+        val mode = runCatching {
+            if (modeStr != null) com.ysc.helper.model.LiveProbeMode.valueOf(modeStr)
+            else com.ysc.helper.model.LiveProbeMode.FAST_TURBO
+        }.getOrDefault(com.ysc.helper.model.LiveProbeMode.FAST_TURBO)
+
         ProbeSettings(
-            maxConcurrency = (prefs[KEY_CONCURRENCY] ?: 16).coerceIn(4, 32),
+            maxConcurrency = (prefs[KEY_CONCURRENCY] ?: 24).coerceIn(4, 64),
             speedSamples = (prefs[KEY_SAMPLES] ?: 1).coerceIn(1, 3),
-            httpsOnly = prefs[KEY_HTTPS_ONLY] ?: false
+            httpsOnly = prefs[KEY_HTTPS_ONLY] ?: false,
+            liveProbeMode = mode,
+            skipUnreachableIpv6 = prefs[KEY_SKIP_IPV6] ?: true
         )
     }
 
@@ -92,9 +102,11 @@ class RepoScanRepository(
 
     suspend fun updateSettings(settings: ProbeSettings) {
         appContext.dataStore.edit { prefs ->
-            prefs[KEY_CONCURRENCY] = settings.maxConcurrency.coerceIn(4, 32)
+            prefs[KEY_CONCURRENCY] = settings.maxConcurrency.coerceIn(4, 64)
             prefs[KEY_SAMPLES] = settings.speedSamples.coerceIn(1, 3)
             prefs[KEY_HTTPS_ONLY] = settings.httpsOnly
+            prefs[KEY_LIVE_MODE] = settings.liveProbeMode.name
+            prefs[KEY_SKIP_IPV6] = settings.skipUnreachableIpv6
         }
     }
 

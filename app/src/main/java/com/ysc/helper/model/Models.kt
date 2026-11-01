@@ -182,6 +182,12 @@ data class ScanStatistics(
 /* ==================== V3.0 新增：直播源（IPTV）领域模型 ==================== */
 
 @Serializable
+enum class LiveProbeMode(val label: String, val desc: String) {
+    FAST_TURBO("极速并发", "边拉边测流水线 + 同源宕机熔断 + 同台3路优选限额"),
+    DEEP_FULL("深度全量", "全量候选逐一深度采样实测吞吐码率")
+}
+
+@Serializable
 data class LiveChannelItem(
     val id: String,
     val name: String,
@@ -193,6 +199,7 @@ data class LiveChannelItem(
     val bitrateKbps: Int = 0,
     val ttfbMs: Long = 0L,
     val isHttps: Boolean = false,
+    val logoUrl: String = "",
     val note: String = ""
 )
 
@@ -214,6 +221,7 @@ data class LiveScanSnapshot(
     val listsOk: Int = 0,
     val listsTotal: Int = 0,
     val incompleteCount: Int = 0,
+    val skippedSmartCount: Int = 0,
     val groups: List<LiveChannelGroup> = emptyList()
 )
 
@@ -263,14 +271,28 @@ data class ThreadPoolTelemetry(
 )
 
 data class ProbeSettings(
-    val maxConcurrency: Int = 16,
+    val maxConcurrency: Int = 24,
     val speedSamples: Int = 1,
     val connectTimeoutMs: Long = 4500L,
     val readTimeoutMs: Long = 5500L,
     val maxDepth: Int = 3,
     val maxChildrenPerMulti: Int = 100,
-    val httpsOnly: Boolean = false
+    val httpsOnly: Boolean = false,
+    val liveProbeMode: LiveProbeMode = LiveProbeMode.FAST_TURBO,
+    val skipUnreachableIpv6: Boolean = true
 )
+
+data class LanShareState(
+    val running: Boolean = false,
+    val ipAddress: String = "",
+    val port: Int = 9898,
+    val requestCount: Int = 0,
+    val error: String = ""
+) {
+    val vodUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.json" else ""
+    val liveM3uUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.m3u" else ""
+    val liveTxtUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.txt" else ""
+}
 
 data class FilterState(
     val keyword: String = "",

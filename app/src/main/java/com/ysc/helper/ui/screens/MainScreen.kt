@@ -27,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.ysc.helper.ui.components.LivePlayerDialog
 import com.ysc.helper.viewmodel.AppTab
 import com.ysc.helper.viewmodel.MainViewModel
 
@@ -45,6 +46,7 @@ fun MainScreen(
     val telemetry by viewModel.telemetry.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val customSeeds by viewModel.customSeeds.collectAsState()
+    val lanShareState by viewModel.lanShareState.collectAsState()
     val statistics by viewModel.statistics.collectAsState()
     val filteredTree by viewModel.filteredTree.collectAsState()
     val filterState by viewModel.filterState.collectAsState()
@@ -58,6 +60,7 @@ fun MainScreen(
     val bestActiveGroups by viewModel.bestActiveGroups.collectAsState()
     val liveKeyword by viewModel.liveKeyword.collectAsState()
     val liveOnlyAvailable by viewModel.liveOnlyAvailable.collectAsState()
+    val playingLiveItem by viewModel.playingLiveItem.collectAsState()
 
     val historyList by viewModel.historyList.collectAsState()
 
@@ -69,18 +72,38 @@ fun MainScreen(
         }
     }
 
+    // 内置原生直播试播器浮层（支持同台多源秒切、上下换台、解码分辨率显示与横竖屏全屏）
+    playingLiveItem?.let { currentPlay ->
+        val backups = remember(currentPlay, liveSnapshot) {
+            viewModel.getSameChannelBackups(currentPlay)
+        }
+        LivePlayerDialog(
+            currentItem = currentPlay,
+            sameChannelBackups = backups,
+            isSelectedForExport = currentPlay.url in selectedLiveUrls,
+            onSwitchStream = viewModel::playLiveChannel,
+            onPrevChannel = { viewModel.stepLivePlayerChannel(-1) },
+            onNextChannel = { viewModel.stepLivePlayerChannel(1) },
+            onToggleSelectForExport = {
+                viewModel.toggleLiveChannelSelected(currentPlay.groupName, currentPlay.url)
+            },
+            onCopyUrl = { url -> onCopyToClipboard("ysc_stream_url", url) },
+            onDismiss = viewModel::closeLivePlayer
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text(
-                            text = "影视仓接口助手 V3.0",
+                            text = "影视仓接口助手 V3.1",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp
                         )
                         Text(
-                            text = "原生正式版 · 影视源极速探测 / 直播源真流优选 / 隐写解密",
+                            text = "原生正式版 · 64路极速流测 / 内置直播播放器 / 局域网TV推送",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -135,13 +158,16 @@ fun MainScreen(
                     telemetry = telemetry,
                     settings = settings,
                     customSeeds = customSeeds,
+                    lanShareState = lanShareState,
                     onBatchInputChange = viewModel::updateBatchInputText,
                     onStartFullScan = viewModel::startFullScan,
                     onStartGivenInputScan = viewModel::startGivenInputScan,
                     onCancelScan = viewModel::cancelScan,
                     onUpdateSettings = viewModel::updateProbeSettings,
                     onAddCustomSeed = viewModel::addCustomSeedLine,
-                    onRemoveCustomSeed = viewModel::removeCustomSeedLine
+                    onRemoveCustomSeed = viewModel::removeCustomSeedLine,
+                    onToggleLanShare = viewModel::toggleLanShareServer,
+                    onCopyUrl = { url -> onCopyToClipboard("ysc_lan_url", url) }
                 )
 
                 AppTab.VOD_RESULT -> ResultScreen(
@@ -171,6 +197,7 @@ fun MainScreen(
                     isLiveRunning = isLiveRunning,
                     isVodRunning = isRunning,
                     liveProgress = liveProgress,
+                    settings = settings,
                     snapshot = liveSnapshot,
                     expandedGroups = expandedLiveGroups,
                     selectedUrls = selectedLiveUrls,
@@ -179,6 +206,7 @@ fun MainScreen(
                     onlyAvailable = liveOnlyAvailable,
                     onStartLiveScan = viewModel::startLiveScan,
                     onCancelLiveScan = viewModel::cancelLiveScan,
+                    onUpdateSettings = viewModel::updateProbeSettings,
                     onKeywordChange = viewModel::updateLiveKeyword,
                     onToggleOnlyAvailable = viewModel::toggleLiveOnlyAvailable,
                     onToggleGroupExpand = viewModel::toggleLiveGroupExpanded,
@@ -201,6 +229,7 @@ fun MainScreen(
                             onCopyToClipboard("ysc_live_txt", txt)
                         }
                     },
+                    onPlayChannel = viewModel::playLiveChannel,
                     onCopyStreamUrl = { url ->
                         onCopyToClipboard("ysc_stream_url", url)
                     }

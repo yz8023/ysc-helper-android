@@ -28,6 +28,7 @@ object LivePlaylistParser {
 
     private val GROUP_TITLE_REGEX = Regex("""group-title\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
     private val TVG_NAME_REGEX = Regex("""tvg-name\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+    private val TVG_LOGO_REGEX = Regex("""tvg-logo\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
     private val CCTV_NUM_REGEX = Regex("""^CCTV[-\s]*(\d+\+?|4K|8K|5\+)""", RegexOption.IGNORE_CASE)
     private val QUALITY_NOISE_REGEX = Regex(
         """(?i)[\s_\-\[\]()【】]*(?:超高清|高清|标清|蓝光|频道|备|测试|IPV6|IPV4|HEVC|H\.?265|50FPS|FHD|UHD|HD|SD|1080P|720P|4K)+[\s_\-\[\]()【】]*$"""
@@ -37,7 +38,8 @@ object LivePlaylistParser {
         val displayName: String,
         val canonicalKey: String,
         val url: String,
-        val groupName: String
+        val groupName: String,
+        val logoUrl: String = ""
     )
 
     /**
@@ -58,6 +60,7 @@ object LivePlaylistParser {
         val out = ArrayList<RawLiveCandidate>()
         var pendingName = ""
         var pendingGroup = ""
+        var pendingLogo = ""
 
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
@@ -65,6 +68,7 @@ object LivePlaylistParser {
 
             if (line.startsWith("#EXTINF:", ignoreCase = true)) {
                 pendingGroup = GROUP_TITLE_REGEX.find(line)?.groupValues?.getOrNull(1).orEmpty()
+                pendingLogo = TVG_LOGO_REGEX.find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
                 val commaName = line.substringAfterLast(',', "").trim()
                 val tvgName = TVG_NAME_REGEX.find(line)?.groupValues?.getOrNull(1).orEmpty().trim()
                 pendingName = commaName.ifBlank { tvgName }
@@ -77,10 +81,11 @@ object LivePlaylistParser {
                 val cleanUrl = line.substringBefore('$').trim()
                 if (pendingName.isNotBlank() && isPlausibleLiveUrl(cleanUrl)) {
                     val (disp, canon, grp) = normalizeAndClassify(pendingName, pendingGroup)
-                    out.add(RawLiveCandidate(disp, canon, cleanUrl, grp))
+                    out.add(RawLiveCandidate(disp, canon, cleanUrl, grp, pendingLogo))
                 }
                 pendingName = ""
                 pendingGroup = ""
+                pendingLogo = ""
             }
         }
         return out
@@ -106,7 +111,6 @@ object LivePlaylistParser {
             val urlsPart = line.substring(commaIdx + 1).trim()
             if (rawName.isBlank() || urlsPart.isBlank()) continue
 
-            // 影视仓 TXT 支持同一频道使用 '#' 串联多个备用源，且每条源末尾可能带 '$备注'
             for (seg in urlsPart.split('#')) {
                 val cleanUrl = seg.substringBefore('$').trim()
                 if (isPlausibleLiveUrl(cleanUrl)) {
@@ -126,7 +130,6 @@ object LivePlaylistParser {
         val upper = trimmed.uppercase(Locale.ROOT)
         val hintUpper = rawGroupHint.uppercase(Locale.ROOT)
 
-        // 生成用于「选择最优」同台聚合的标准 canonicalKey
         val cctvMatch = CCTV_NUM_REGEX.find(upper)
         val canonicalKey = if (cctvMatch != null) {
             val num = cctvMatch.groupValues[1].uppercase(Locale.ROOT)
@@ -249,11 +252,11 @@ object LivePlaylistParser {
     }
 
     /**
-     * 导出标准 M3U 播放列表（可直接导入影视仓 / TVBox / TiviMate / Kodi / PotPlayer）
+     * 导出标准 M3U 播放列表（自动注入 EPG 电子节目单表头与台标 tvg-logo，可直接导入影视仓 / TVBox / TiviMate）
      */
     fun buildM3uPlaylist(groups: List<LiveChannelGroup>, selectedUrls: Set<String>): String {
         val sb = StringBuilder(4096)
-        sb.append("#EXTM3U\n")
+        sb.append("#EXTM3U x-tvg-url=\"").append(LiveSeedProvider.DEFAULT_EPG_XML_URL).append("\"\n")
         for (group in groups) {
             for (item in group.items) {
                 if (item.url !in selectedUrls) continue
@@ -261,7 +264,11 @@ object LivePlaylistParser {
                 val safeName = item.name.replace("\r", "").replace("\n", "")
                 sb.append("#EXTINF:-1 tvg-name=\"")
                     .append(item.canonicalKey.replace("\"", "'"))
-                    .append("\" group-title=\"")
+                    .append("\"")
+                if (item.logoUrl.isNotBlank()) {
+                    sb.append(" tvg-logo=\"").append(item.logoUrl.replace("\"", "'")).append("\"")
+                }
+                sb.append(" group-title=\"")
                     .append(safeGroup)
                     .append("\",")
                     .append(safeName)

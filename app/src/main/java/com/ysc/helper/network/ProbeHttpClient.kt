@@ -38,15 +38,18 @@ class ProbeHttpClient(
         val error: String = ""
     )
 
+    private val sharedDns = SafeSsrfDns()
+    private val sharedConnectionPool = ConnectionPool(64, 2, TimeUnit.MINUTES)
+
     private val okHttpDispatcher = Dispatcher(threadPoolManager.networkDispatcherExecutor).apply {
-        maxRequests = 64
-        maxRequestsPerHost = 6
+        maxRequests = 128
+        maxRequestsPerHost = 16
     }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(okHttpDispatcher)
-        .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
-        .dns(SafeSsrfDns())
+        .connectionPool(sharedConnectionPool)
+        .dns(sharedDns)
         .addNetworkInterceptor(SafeRedirectInterceptor(httpsOnlyProvider))
         .followRedirects(true)
         .followSslRedirects(true)
@@ -55,6 +58,25 @@ class ProbeHttpClient(
         .readTimeout(6000, TimeUnit.MILLISECONDS)
         .callTimeout(8500, TimeUnit.MILLISECONDS)
         .build()
+
+    /**
+     * 为内置 Media3 ExoPlayer 直播播放器创建共享连接池与防 SSRF 的流媒体 OkHttpClient（callTimeout = 0 允许无限持续观看）
+     */
+    fun createExoPlayerOkHttpClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .connectionPool(sharedConnectionPool)
+            .dns(sharedDns)
+            .addNetworkInterceptor(SafeRedirectInterceptor(httpsOnlyProvider))
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(7000, TimeUnit.MILLISECONDS)
+            .readTimeout(12000, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    fun defaultTvBoxUserAgent(): String = TVBOX_USER_AGENT
 
     fun inFlightCallCount(): Int = okHttpDispatcher.runningCallsCount() + okHttpDispatcher.queuedCallsCount()
 
@@ -242,7 +264,8 @@ class ProbeHttpClient(
         maxBytes: Int = 48 * 1024,
         connectTimeoutMs: Long = 3200L,
         readTimeoutMs: Long = 3500L,
-        httpsOnly: Boolean = false
+        httpsOnly: Boolean = false,
+        useRangeHeader: Boolean = false
     ): StreamPrefixOutcome {
         val validation = UrlSecurityValidator.validateAndPrepareUrl(rawUrl, httpsOnly = httpsOnly)
         if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
@@ -256,12 +279,14 @@ class ProbeHttpClient(
             .callTimeout(connectTimeoutMs + readTimeoutMs + 800L, TimeUnit.MILLISECONDS)
             .build()
 
-        val request = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(valid.asciiUrl)
             .header("User-Agent", TVBOX_USER_AGENT)
             .header("Accept", "*/*")
-            .get()
-            .build()
+        if (useRangeHeader && maxBytes > 0) {
+            reqBuilder.header("Range", "bytes=0-${maxBytes - 1}")
+        }
+        val request = reqBuilder.get().build()
 
         val startNs = System.nanoTime()
 
