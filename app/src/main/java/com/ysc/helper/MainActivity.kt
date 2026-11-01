@@ -16,7 +16,7 @@ import com.ysc.helper.ui.theme.YscHelperTheme
 import com.ysc.helper.viewmodel.MainViewModel
 
 /**
- * 纯原生 Jetpack Compose 主入口 Activity（V3.0 正式版：零 WebView、零 JSBridge）
+ * 纯原生 Jetpack Compose 主入口 Activity（V3.3 正式版：支持 JSON / .bcl / .m3u 多格式导出）
  */
 class MainActivity : ComponentActivity() {
 
@@ -36,6 +36,15 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // 使用 application/octet-stream 确保各品牌 ROM 系统文件选择器严格保留 .bcl 后缀，不自动追加 .json/.txt
+                val saveBclLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportBclToUri(targetUri)
+                    }
+                }
+
                 val saveM3uLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("audio/x-mpegurl")
                 ) { targetUri ->
@@ -48,6 +57,9 @@ class MainActivity : ComponentActivity() {
                     viewModel = mainViewModel,
                     onRequestCreateDocument = {
                         saveJsonLauncher.launch("ysc_config_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateBclDocument = {
+                        saveBclLauncher.launch("ysc_biecuile_${System.currentTimeMillis() / 1000}.bcl")
                     },
                     onRequestCreateM3uDocument = {
                         saveM3uLauncher.launch("ysc_live_${System.currentTimeMillis() / 1000}.m3u")

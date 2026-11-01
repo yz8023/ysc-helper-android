@@ -1,13 +1,22 @@
-# 影视仓接口助手 V3.2（纯原生正式版 · 影院级全屏直播引擎 & 64线程极速流测）
+# 影视仓接口助手 V3.3（纯原生正式版 · TVBox / Biecuile(.bcl)双生态导出 & 影院级全屏直播）
 
 本项目是将原单文件 WebView 套壳实现彻底重构并深度增强而成的 **100% 纯原生 Android 正式版工程**（Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer + 四层物理隔离线程池 + OkHttp + Room + WorkManager）。
 
 * **完整安全与架构深度审计白皮书**：请参阅 [`docs/AUDIT_AND_ARCHITECTURE_REPORT.md`](docs/AUDIT_AND_ARCHITECTURE_REPORT.md)
-* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v3.2.0-release.apk`（仅约 2.7 MB，影院级全屏直播引擎 + 局域网 TV 推送，支持直接覆盖升级）
+* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v3.3.0-release.apk`（仅约 2.7 MB，支持影视仓 `.json` 与 Biecuile `.bcl` 双格式导出、影院级全屏直播与局域网推送，支持直接覆盖升级）
 
 ---
 
-## 一、V3.2 影院级直播全屏显示优化与多仓树交互修复
+## 一、V3.3 新增：Biecuile（别催了 / langhuan）`.bcl` 影视源格式复制与导出
+
+1. **严格对齐 `langhuan` v1 参数规范（`BiecuileExporter`）**
+   - 原生支持导出与复制 `{"app": "langhuan", "version": 1, "sources": [...], "exportedAt": "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"}` 格式；
+   - 自动将已验证去重的极速单仓按实测延迟由低到高排列，完整写入 16 位微秒级唯一 `id`、`type: "tvbox"`、实测 `latencyMs`、站点规模 `movieCount`、`checkedAt` 毫秒时间戳，以及全部认证保留字段（`username`/`password`/`token`/`userId`/`homeSite`/`icon`），对无备注名称的接口自动提取域名（如 `raw.liucn.cc`）作为显示名；
+   - **一键复制 + 原生 `.bcl` 文件导出 + 局域网直下**：「影视源」页提供专属 **`复制BCL`** 与 **`导出.bcl`** 按钮（采用 `application/octet-stream` SAF 通道，确保各品牌 ROM 严格保留 `.bcl` 后缀不追加 `.json`），同时局域网服务新增 `/vod.bcl` 附件下载端点。
+
+---
+
+## 二、V3.2 影院级直播全屏显示优化与多仓树交互修复
 
 1. **影院级全窗口原生直播引擎（`LivePlayerDialog` 全面重构升级）**
    - **零重建无黑屏真全屏沉浸模式**：由受限浮动 `Dialog` 升级为根窗口全屏挂载，配合 `configChanges` 原地横竖屏无缝切换（0 毫秒 Activity 不销毁、ExoPlayer 不断流）、`WindowInsetsControllerCompat` 自动隐藏状态栏/导航栏并延伸至刘海区边缘；

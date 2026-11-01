@@ -1,6 +1,16 @@
 package com.ysc.helper.model
 
+import com.ysc.helper.security.UrlSecurityValidator
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.net.URI
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Serializable
 enum class RepoKind(val label: String) {
@@ -125,6 +135,167 @@ data class ExportedUrlEntry(
 data class ExportedUrlsConfig(
     val urls: List<ExportedUrlEntry>
 )
+
+/**
+ * Biecuile（别催了 / langhuan）播放器影视源导入参数模型（文件后缀 .bcl）
+ */
+@Serializable
+data class BiecuileSourceEntry(
+    val id: String,
+    val type: String = "tvbox",
+    val name: String,
+    val url: String,
+    val username: String = "",
+    val password: String = "",
+    val token: String = "",
+    val userId: String = "",
+    val latencyMs: Int = 0,
+    val movieCount: Int = 0,
+    val showCount: Int = 0,
+    val checkedAt: Long = 0L,
+    val homeSite: String = "",
+    val icon: String = ""
+)
+
+@Serializable
+data class BiecuileExportConfig(
+    val app: String = "langhuan",
+    val version: Int = 1,
+    val sources: List<BiecuileSourceEntry>,
+    val exportedAt: String
+)
+
+/**
+ * Biecuile (.bcl) 导出构建器：
+ * 严格对齐 {"app":"langhuan","version":1,"sources":[...],"exportedAt":"yyyy-MM-dd'T'HH:mm:ss.SSSSSS"} 结构，
+ * 自动注入实测延迟 latencyMs、站点规模 movieCount、16位微秒级唯一 id、checkedAt 毫秒戳与主机名回退名称。
+ */
+object BiecuileExporter {
+    private val exportedAtFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS", Locale.US)
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private val bclJson = Json {
+        prettyPrint = true
+        prettyPrintIndent = " "
+        encodeDefaults = true
+    }
+
+    fun resolveDisplayName(rawName: String, cleanedUrl: String): String {
+        val trimmed = rawName.trim()
+        if (trimmed.isNotEmpty() &&
+            !trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        val host = runCatching { URI(cleanedUrl).host }.getOrNull()?.trim().orEmpty()
+        return host.ifEmpty { cleanedUrl }
+    }
+
+    fun buildConfig(
+        roots: List<RepoNode>,
+        fallbackExported: ExportedUrlsConfig? = null,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        nanoOffset: Int = ((System.nanoTime() / 1_000L) % 1_000L).let { if (it < 0) (-it).toInt() else it.toInt() }
+    ): BiecuileExportConfig {
+        data class Candidate(
+            val sortLatency: Long,
+            val actualLatencyMs: Int,
+            val siteCount: Int,
+            val name: String,
+            val url: String
+        )
+
+        val seenNorm = HashSet<String>()
+        val candidates = ArrayList<Candidate>()
+
+        fun collectLeaves(node: RepoNode) {
+            if (node.kind.isMulti) {
+                node.children.forEach(::collectLeaves)
+            } else if (node.available && node.kind == RepoKind.SINGLE) {
+                val cleaned = UrlSecurityValidator.cleanSourceUrl(node.url)
+                val norm = UrlSecurityValidator.normalizeUrl(cleaned)
+                if (norm.isNotBlank() && seenNorm.add(norm)) {
+                    candidates.add(
+                        Candidate(
+                            sortLatency = node.totalMs ?: Long.MAX_VALUE,
+                            actualLatencyMs = (node.totalMs ?: 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+                            siteCount = node.siteCount.coerceAtLeast(0),
+                            name = resolveDisplayName(node.name, cleaned),
+                            url = cleaned
+                        )
+                    )
+                }
+            }
+        }
+
+        roots.forEach(::collectLeaves)
+
+        if (candidates.isEmpty() && fallbackExported != null) {
+            fallbackExported.urls.forEachIndexed { idx, entry ->
+                val cleaned = UrlSecurityValidator.cleanSourceUrl(entry.url)
+                val norm = UrlSecurityValidator.normalizeUrl(cleaned)
+                if (norm.isNotBlank() && seenNorm.add(norm)) {
+                    candidates.add(
+                        Candidate(
+                            sortLatency = idx.toLong(),
+                            actualLatencyMs = 0,
+                            siteCount = 0,
+                            name = resolveDisplayName(entry.name, cleaned),
+                            url = cleaned
+                        )
+                    )
+                }
+            }
+        }
+
+        candidates.sortBy { it.sortLatency }
+
+        val baseMicros = nowEpochMs * 1_000L + nanoOffset.coerceIn(0, 999)
+        val localDt = LocalDateTime.ofInstant(
+            Instant.ofEpochMilli(nowEpochMs).plusNanos(nanoOffset.coerceIn(0, 999) * 1_000L),
+            ZoneId.systemDefault()
+        )
+        val exportedAtStr = localDt.format(exportedAtFormatter)
+
+        val sourceEntries = candidates.mapIndexed { index, item ->
+            BiecuileSourceEntry(
+                id = (baseMicros + index).toString(),
+                type = "tvbox",
+                name = item.name,
+                url = item.url,
+                username = "",
+                password = "",
+                token = "",
+                userId = "",
+                latencyMs = item.actualLatencyMs,
+                movieCount = item.siteCount,
+                showCount = 0,
+                checkedAt = nowEpochMs,
+                homeSite = "",
+                icon = ""
+            )
+        }
+
+        return BiecuileExportConfig(
+            app = "langhuan",
+            version = 1,
+            sources = sourceEntries,
+            exportedAt = exportedAtStr
+        )
+    }
+
+    fun formatBclJson(
+        roots: List<RepoNode>,
+        fallbackExported: ExportedUrlsConfig? = null,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): String? {
+        val cfg = buildConfig(roots = roots, fallbackExported = fallbackExported, nowEpochMs = nowEpochMs)
+        if (cfg.sources.isEmpty()) return null
+        return bclJson.encodeToString(cfg)
+    }
+}
 
 @Serializable
 data class ScanStatistics(
@@ -290,6 +461,7 @@ data class LanShareState(
     val error: String = ""
 ) {
     val vodUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.json" else ""
+    val vodBclUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.bcl" else ""
     val liveM3uUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.m3u" else ""
     val liveTxtUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.txt" else ""
 }

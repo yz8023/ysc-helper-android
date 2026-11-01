@@ -1,5 +1,6 @@
 package com.ysc.helper.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -35,6 +37,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -48,6 +51,7 @@ import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.ui.components.RepoTreeCard
+import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.StatusOkGreen
 import com.ysc.helper.viewmodel.FilteredTreeData
 import com.ysc.helper.viewmodel.VodTreeFilter
@@ -66,9 +70,11 @@ fun ResultScreen(
     onExpandOrCollapseAll: (Boolean) -> Unit,
     onExportSaveFile: () -> Unit,
     onCopyConfigJson: () -> Unit,
+    onExportSaveBclFile: () -> Unit,
+    onCopyBclConfig: () -> Unit,
     onCopySingleUrl: (String) -> Unit
 ) {
-    // 严格以用户控制的 expandedNodeIds 作为唯一展开状态数据源，彻底消除筛选态锁定无法收起的问题
+    // 严格以用户控制的 expandedNodeIds 作为唯一展开状态数据源
     val flattenedVisibleNodes = remember(filteredTree.visibleRoots, expandedNodeIds) {
         VodTreeFilter.flattenVisibleNodes(filteredTree.visibleRoots, expandedNodeIds)
     }
@@ -77,6 +83,7 @@ fun ResultScreen(
     val activeExpandedCount = remember(filteredTree.expandableMultiIds, expandedNodeIds) {
         filteredTree.expandableMultiIds.count { it in expandedNodeIds }
     }
+    val canExport = statistics.exportableUniqueCount > 0
 
     Column(
         modifier = Modifier
@@ -135,7 +142,7 @@ fun ResultScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // 3. 筛选标签栏 + 多仓展开/收起控制
+        // 3. 筛选标签栏
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -177,61 +184,110 @@ fun ResultScreen(
             )
         }
 
-        // 4. 操作栏（展开/收起 + 导出配置）
+        // 4A. 多仓树展开与收起控制栏
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = if (totalExpandableCount > 0) {
-                    "匹配 ${filteredTree.matchedNodeCount} · 展开 $activeExpandedCount/$totalExpandableCount"
+                    "匹配 ${filteredTree.matchedNodeCount} 条 · 多仓已展开 $activeExpandedCount/$totalExpandableCount"
                 } else {
                     "匹配 ${filteredTree.matchedNodeCount} 条"
                 },
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
             )
+            Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = { onExpandOrCollapseAll(true) },
                 enabled = totalExpandableCount > 0 && activeExpandedCount < totalExpandableCount,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
             ) {
-                Icon(Icons.Default.UnfoldMore, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.UnfoldMore, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(modifier = Modifier.width(2.dp))
                 Text("全部展开", fontSize = 11.sp)
             }
             TextButton(
                 onClick = { onExpandOrCollapseAll(false) },
                 enabled = activeExpandedCount > 0,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
             ) {
-                Icon(Icons.Default.UnfoldLess, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.UnfoldLess, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(modifier = Modifier.width(2.dp))
                 Text("全部收起", fontSize = 11.sp)
             }
+        }
 
-            Spacer(modifier = Modifier.weight(1f))
-
+        // 4B. 双生态一键复制与文件导出栏（TVBox .json + Biecuile .bcl）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "影视仓:",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
             OutlinedButton(
                 onClick = onCopyConfigJson,
-                enabled = statistics.exportableUniqueCount > 0,
+                enabled = canExport,
                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
                 Spacer(modifier = Modifier.width(3.dp))
                 Text("复制JSON", fontSize = 11.sp)
             }
-
-            Spacer(modifier = Modifier.width(5.dp))
-
             Button(
                 onClick = onExportSaveFile,
-                enabled = statistics.exportableUniqueCount > 0,
+                enabled = canExport,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
             ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
                 Spacer(modifier = Modifier.width(3.dp))
-                Text("导出", fontSize = 11.sp)
+                Text("导出.json", fontSize = 11.sp)
+            }
+
+            VerticalDivider(
+                modifier = Modifier
+                    .height(22.dp)
+                    .padding(horizontal = 2.dp)
+            )
+
+            Text(
+                text = "Biecuile:",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = AccentPurple
+            )
+            OutlinedButton(
+                onClick = onCopyBclConfig,
+                enabled = canExport,
+                border = BorderStroke(
+                    1.dp,
+                    if (canExport) AccentPurple.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentPurple),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("复制BCL", fontSize = 11.sp)
+            }
+            Button(
+                onClick = onExportSaveBclFile,
+                enabled = canExport,
+                colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("导出.bcl", fontSize = 11.sp, color = Color.White)
             }
         }
 

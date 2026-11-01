@@ -371,6 +371,7 @@ fun TaskScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     listOf(
                         "影视多仓订阅" to lanShareState.vodUrl,
+                        "Biecuile(.bcl)" to lanShareState.vodBclUrl,
                         "直播源 M3U" to lanShareState.liveM3uUrl,
                         "直播源 TXT" to lanShareState.liveTxtUrl
                     ).forEach { (label, url) ->

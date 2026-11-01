@@ -542,4 +542,109 @@ class LiveEngineAndV3FeaturesTest {
         )
         assertEquals(listOf("m-99"), manualClose.map { it.id })
     }
+
+    @Test
+    fun `BiecuileExporter emits exact langhuan v1 bcl JSON schema with all 14 source fields and host fallback`() {
+        val unnamedSingle = RepoNode(
+            id = "s-raw",
+            name = "",
+            url = "https://raw.liucn.cc/box/m.json",
+            normalizedUrl = "https://raw.liucn.cc/box/m.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.MEDIUM,
+            totalMs = 742L,
+            siteCount = 180
+        )
+        val namedFastSingle = RepoNode(
+            id = "s-fast",
+            name = "肥猫极速仓",
+            url = "https://feimao.example.com/api.json",
+            normalizedUrl = "https://feimao.example.com/api.json",
+            kind = RepoKind.SINGLE,
+            available = true,
+            speedGrade = SpeedGrade.FAST,
+            totalMs = 195L,
+            siteCount = 68
+        )
+        val duplicateInMulti = RepoNode(
+            id = "m-dup",
+            name = "聚合多仓",
+            url = "https://multi.example.com/store.json",
+            normalizedUrl = "https://multi.example.com/store.json",
+            kind = RepoKind.MULTI_STOREHOUSE,
+            available = true,
+            children = listOf(unnamedSingle.copy(id = "s-raw-dup"))
+        )
+
+        val fixedEpochMs = 1793551104450L
+        val rawBcl = com.ysc.helper.model.BiecuileExporter.formatBclJson(
+            roots = listOf(duplicateInMulti, namedFastSingle),
+            nowEpochMs = fixedEpochMs
+        )
+        assertNotNull(rawBcl)
+        val text = rawBcl!!
+
+        // 验证顶层与全部默认空字符串字段均完整序列化（未被省略）
+        assertTrue(text.contains("\"app\": \"langhuan\""))
+        assertTrue(text.contains("\"version\": 1"))
+        assertTrue(text.contains("\"type\": \"tvbox\""))
+        assertTrue(text.contains("\"username\": \"\""))
+        assertTrue(text.contains("\"password\": \"\""))
+        assertTrue(text.contains("\"token\": \"\""))
+        assertTrue(text.contains("\"userId\": \"\""))
+        assertTrue(text.contains("\"homeSite\": \"\""))
+        assertTrue(text.contains("\"icon\": \"\""))
+
+        val parsed = kotlinx.serialization.json.Json.decodeFromString(
+            com.ysc.helper.model.BiecuileExportConfig.serializer(),
+            text
+        )
+        assertEquals("langhuan", parsed.app)
+        assertEquals(1, parsed.version)
+        assertTrue(Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}""").matches(parsed.exportedAt))
+
+        // 去重后仅 2 条，且按延迟升序排列（195ms 在前，742ms 在后）
+        assertEquals(2, parsed.sources.size)
+        assertEquals("肥猫极速仓", parsed.sources[0].name)
+        assertEquals(195, parsed.sources[0].latencyMs)
+        assertEquals(68, parsed.sources[0].movieCount)
+
+        // 无备注名的线路自动提取域名 raw.liucn.cc 作为名称
+        assertEquals("raw.liucn.cc", parsed.sources[1].name)
+        assertEquals("https://raw.liucn.cc/box/m.json", parsed.sources[1].url)
+        assertEquals(742, parsed.sources[1].latencyMs)
+        assertEquals(180, parsed.sources[1].movieCount)
+        assertEquals(fixedEpochMs, parsed.sources[1].checkedAt)
+
+        // 16 位数字微秒级唯一 ID
+        assertEquals(16, parsed.sources[0].id.length)
+        assertEquals(16, parsed.sources[1].id.length)
+        assertTrue(parsed.sources[0].id != parsed.sources[1].id)
+    }
+
+    @Test
+    fun `LocalLanShareServer serves Biecuile vod bcl attachment endpoint`() {
+        var count = 0
+        val sampleBcl = """{"app":"langhuan","version":1,"sources":[],"exportedAt":"2026-11-02T02:26:53.190746"}"""
+        val server = com.ysc.helper.network.LocalLanShareServer(
+            vodJsonProvider = { """{"urls":[]}""" },
+            vodBclProvider = { sampleBcl },
+            liveM3uProvider = { "#EXTM3U\n" },
+            liveTxtProvider = { "" },
+            onRequestServed = { count = it }
+        )
+
+        val port = server.start(preferredPort = 0).getOrThrow()
+        try {
+            val conn = java.net.URL("http://127.0.0.1:$port/vod.bcl").openConnection() as java.net.HttpURLConnection
+            val disp = conn.getHeaderField("Content-Disposition").orEmpty()
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            assertTrue(disp.contains(".bcl"))
+            assertTrue(body.contains("\"app\":\"langhuan\""))
+            assertEquals(1, count)
+        } finally {
+            server.stop()
+        }
+    }
 }

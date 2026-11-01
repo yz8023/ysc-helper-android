@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.ysc.helper.YscApplication
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.live.LivePlaylistParser
+import com.ysc.helper.model.BiecuileExporter
 import com.ysc.helper.model.ExportedUrlsConfig
 import com.ysc.helper.model.FilterState
 import com.ysc.helper.model.LanShareState
@@ -805,6 +806,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return repository.formatExportConfigJson(cfg)
     }
 
+    // ==================== V3.3 新增：Biecuile (.bcl / langhuan) 影视源参数导出与复制 ====================
+    fun getExportBclOrNull(): String? {
+        return BiecuileExporter.formatBclJson(
+            roots = _roots.value,
+            fallbackExported = _exportedConfig.value
+        )
+    }
+
+    fun writeExportBclToUri(targetUri: Uri) {
+        val bclConfig = BiecuileExporter.buildConfig(
+            roots = _roots.value,
+            fallbackExported = _exportedConfig.value
+        )
+        if (bclConfig.sources.isEmpty()) {
+            emitToast("暂无可导出的可用单仓配置")
+            return
+        }
+        val bclText = BiecuileExporter.formatBclJson(
+            roots = _roots.value,
+            fallbackExported = _exportedConfig.value
+        ) ?: return
+        val count = bclConfig.sources.size
+
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(bclText.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开 .bcl 目标文件输出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    emitToast("BCL 导出成功（共 $count 条可用源，后缀 .bcl）")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    emitToast("BCL 导出失败：${err.message}")
+                }
+            }
+        }
+    }
+
     // ==================== V3.1 内置直播源即点即播与同台秒切 ====================
     fun playLiveChannel(item: LiveChannelItem) {
         _playingLiveItem.value = item
@@ -865,6 +907,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val server = LocalLanShareServer(
             vodJsonProvider = {
                 getExportConfigJsonOrNull() ?: """{"urls":[]}"""
+            },
+            vodBclProvider = {
+                getExportBclOrNull() ?: """{"app":"langhuan","version":1,"sources":[],"exportedAt":""}"""
             },
             liveM3uProvider = {
                 getExportM3uOrNull() ?: run {

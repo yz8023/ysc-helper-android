@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class LocalLanShareServer(
     private val vodJsonProvider: () -> String,
+    private val vodBclProvider: () -> String = { """{"app":"langhuan","version":1,"sources":[],"exportedAt":""}""" },
     private val liveM3uProvider: () -> String,
     private val liveTxtProvider: () -> String,
     private val onRequestServed: (totalCount: Int) -> Unit
@@ -85,9 +86,15 @@ class LocalLanShareServer(
                 val reqLine = reader.readLine().orEmpty()
                 val path = reqLine.split(' ').getOrNull(1)?.substringBefore('?').orEmpty()
 
+                var extraHeader = ""
                 val (contentType, bodyText) = when (path) {
                     "/vod.json", "/config.json" ->
                         "application/json; charset=utf-8" to vodJsonProvider()
+
+                    "/vod.bcl", "/biecuile.bcl" -> {
+                        extraHeader = "Content-Disposition: attachment; filename=\"ysc_biecuile.bcl\"\r\n"
+                        "application/octet-stream" to vodBclProvider()
+                    }
 
                     "/live.m3u", "/iptv.m3u" ->
                         "audio/x-mpegurl; charset=utf-8" to liveM3uProvider()
@@ -99,10 +106,11 @@ class LocalLanShareServer(
                         <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
                         <title>影视仓接口助手 · 局域网订阅服务</title>
                         <style>body{font-family:sans-serif;padding:20px;background:#0f172a;color:#f8fafc}a{color:#38bdf8;display:block;margin:12px 0;font-size:16px}</style></head>
-                        <body><h3>影视仓接口助手 V3.1 · 局域网订阅已就绪</h3>
+                        <body><h3>影视仓接口助手 V3.3 · 局域网订阅已就绪</h3>
                         <a href="/vod.json">1. 影视源多仓配置 (/vod.json)</a>
-                        <a href="/live.m3u">2. 优选直播源 M3U (/live.m3u)</a>
-                        <a href="/live.txt">3. 优选直播源 TXT (/live.txt)</a>
+                        <a href="/vod.bcl">2. Biecuile 别催了导入包 (/vod.bcl)</a>
+                        <a href="/live.m3u">3. 优选直播源 M3U (/live.m3u)</a>
+                        <a href="/live.txt">4. 优选直播源 TXT (/live.txt)</a>
                         </body></html>
                     """.trimIndent()
                 }
@@ -113,17 +121,18 @@ class LocalLanShareServer(
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: ").append(contentType).append("\r\n")
                     append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                    if (extraHeader.isNotEmpty()) append(extraHeader)
                     append("Access-Control-Allow-Origin: *\r\n")
                     append("Cache-Control: no-cache\r\n")
                     append("Connection: close\r\n\r\n")
                 }
+                if (path == "/vod.json" || path == "/vod.bcl" || path == "/live.m3u" || path == "/live.txt") {
+                    onRequestServed(servedCount.incrementAndGet())
+                }
+
                 out.write(header.toByteArray(StandardCharsets.US_ASCII))
                 out.write(bodyBytes)
                 out.flush()
-
-                if (path == "/vod.json" || path == "/live.m3u" || path == "/live.txt") {
-                    onRequestServed(servedCount.incrementAndGet())
-                }
             }
         }
     }

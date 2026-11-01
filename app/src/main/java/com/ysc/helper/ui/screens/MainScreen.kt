@@ -37,6 +37,7 @@ import com.ysc.helper.viewmodel.MainViewModel
 fun MainScreen(
     viewModel: MainViewModel,
     onRequestCreateDocument: () -> Unit,
+    onRequestCreateBclDocument: () -> Unit,
     onRequestCreateM3uDocument: () -> Unit,
     onCopyToClipboard: (label: String, text: String) -> Unit
 ) {
@@ -80,12 +81,12 @@ fun MainScreen(
                 title = {
                     Column {
                         Text(
-                            text = "影视仓接口助手 V3.2",
+                            text = "影视仓接口助手 V3.3",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp
                         )
                         Text(
-                            text = "原生正式版 · 64路极速流测 / 影院级全屏直播 / 局域网TV推送",
+                            text = "原生正式版 · TVBox / Biecuile(.bcl)双格式导出 · 影院级全屏直播",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -168,6 +169,13 @@ fun MainScreen(
                         val json = viewModel.getExportConfigJsonOrNull()
                         if (json != null) {
                             onCopyToClipboard("ysc_config", json)
+                        }
+                    },
+                    onExportSaveBclFile = onRequestCreateBclDocument,
+                    onCopyBclConfig = {
+                        val bcl = viewModel.getExportBclOrNull()
+                        if (bcl != null) {
+                            onCopyToClipboard("ysc_bcl_config", bcl)
                         }
                     },
                     onCopySingleUrl = { url ->
