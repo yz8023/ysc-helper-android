@@ -1,11 +1,14 @@
 package com.ysc.helper
 
 import android.app.Application
+import com.ysc.helper.comic.ComicSourceEngine
 import com.ysc.helper.data.local.AppDatabase
 import com.ysc.helper.data.repository.RepoScanRepository
+import com.ysc.helper.duanju.ShortDramaEngine
 import com.ysc.helper.engine.MultiThreadProbeEngine
 import com.ysc.helper.engine.ThreadPoolManager
 import com.ysc.helper.live.LiveStreamProbeEngine
+import com.ysc.helper.localpack.TvBoxLocalPackager
 import com.ysc.helper.network.ProbeHttpClient
 
 class YscApplication : Application() {
@@ -20,6 +23,15 @@ class YscApplication : Application() {
         private set
 
     lateinit var liveProbeEngine: LiveStreamProbeEngine
+        private set
+
+    lateinit var localPackager: TvBoxLocalPackager
+        private set
+
+    lateinit var comicEngine: ComicSourceEngine
+        private set
+
+    lateinit var shortDramaEngine: ShortDramaEngine
         private set
 
     lateinit var repository: RepoScanRepository
@@ -40,6 +52,18 @@ class YscApplication : Application() {
             httpClient = probeHttpClient
         )
         liveProbeEngine = LiveStreamProbeEngine(
+            threadPoolManager = threadPoolManager,
+            httpClient = probeHttpClient
+        )
+        localPackager = TvBoxLocalPackager(
+            threadPoolManager = threadPoolManager,
+            httpClient = probeHttpClient
+        )
+        comicEngine = ComicSourceEngine(
+            threadPoolManager = threadPoolManager,
+            httpClient = probeHttpClient
+        )
+        shortDramaEngine = ShortDramaEngine(
             threadPoolManager = threadPoolManager,
             httpClient = probeHttpClient
         )

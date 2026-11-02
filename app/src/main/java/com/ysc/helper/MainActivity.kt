@@ -11,12 +11,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ysc.helper.model.ComicSourceOrigin
 import com.ysc.helper.ui.screens.MainScreen
 import com.ysc.helper.ui.theme.YscHelperTheme
 import com.ysc.helper.viewmodel.MainViewModel
 
 /**
- * 纯原生 Jetpack Compose 主入口 Activity（V3.3 正式版：支持 JSON / .bcl / .m3u 多格式导出）
+ * 纯原生 Jetpack Compose 主入口 Activity（V4.0 全能版：支持离线包.zip / TVBox.json / .bcl / .m3u / 双格式漫画图源导出）
  */
 class MainActivity : ComponentActivity() {
 
@@ -36,12 +37,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 使用 application/octet-stream 确保各品牌 ROM 系统文件选择器严格保留 .bcl 后缀，不自动追加 .json/.txt
                 val saveBclLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/octet-stream")
                 ) { targetUri ->
                     if (targetUri != null) {
                         mainViewModel.writeExportBclToUri(targetUri)
+                    }
+                }
+
+                val saveLocalPackZipLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/zip")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeLocalPackZipToUri(targetUri)
                     }
                 }
 
@@ -53,6 +61,38 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val saveDramaJsonLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportDramaJsonToUri(targetUri)
+                    }
+                }
+
+                val saveDramaBclLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportDramaBclToUri(targetUri)
+                    }
+                }
+
+                val saveYiciyuanComicLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.YICIYUAN)
+                    }
+                }
+
+                val saveLegadoComicLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.LEGADO)
+                    }
+                }
+
                 MainScreen(
                     viewModel = mainViewModel,
                     onRequestCreateDocument = {
@@ -61,8 +101,23 @@ class MainActivity : ComponentActivity() {
                     onRequestCreateBclDocument = {
                         saveBclLauncher.launch("ysc_biecuile_${System.currentTimeMillis() / 1000}.bcl")
                     },
+                    onRequestCreateLocalPackZip = {
+                        saveLocalPackZipLauncher.launch("TVBox_LocalPack_${System.currentTimeMillis() / 1000}.zip")
+                    },
                     onRequestCreateM3uDocument = {
                         saveM3uLauncher.launch("ysc_live_${System.currentTimeMillis() / 1000}.m3u")
+                    },
+                    onRequestCreateDramaJsonDocument = {
+                        saveDramaJsonLauncher.launch("ysc_duanju_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateDramaBclDocument = {
+                        saveDramaBclLauncher.launch("ysc_duanju_${System.currentTimeMillis() / 1000}.bcl")
+                    },
+                    onRequestCreateYiciyuanComicDocument = {
+                        saveYiciyuanComicLauncher.launch("ysc_comic_yiciyuan_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateLegadoComicDocument = {
+                        saveLegadoComicLauncher.launch("ysc_comic_legado_${System.currentTimeMillis() / 1000}.json")
                     },
                     onCopyToClipboard = { label, text ->
                         copyTextToClipboard(label, text)

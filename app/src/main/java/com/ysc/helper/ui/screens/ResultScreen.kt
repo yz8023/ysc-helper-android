@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
@@ -32,6 +33,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ysc.helper.model.FilterState
+import com.ysc.helper.model.LocalPackProgress
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SpeedGrade
@@ -62,6 +65,7 @@ fun ResultScreen(
     filteredTree: FilteredTreeData,
     filterState: FilterState,
     expandedNodeIds: Set<String>,
+    localPackProgress: LocalPackProgress,
     onKeywordChange: (String) -> Unit,
     onKindFilterChange: (RepoKind?) -> Unit,
     onAvailFilterChange: (Boolean?) -> Unit,
@@ -72,6 +76,8 @@ fun ResultScreen(
     onCopyConfigJson: () -> Unit,
     onExportSaveBclFile: () -> Unit,
     onCopyBclConfig: () -> Unit,
+    onExportLocalPackZip: () -> Unit,
+    onCopyClanUri: () -> Unit,
     onCopySingleUrl: (String) -> Unit
 ) {
     // 严格以用户控制的 expandedNodeIds 作为唯一展开状态数据源
@@ -288,6 +294,79 @@ fun ResultScreen(
                 Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
                 Spacer(modifier = Modifier.width(3.dp))
                 Text("导出.bcl", fontSize = 11.sp, color = Color.White)
+            }
+
+            VerticalDivider(
+                modifier = Modifier
+                    .height(22.dp)
+                    .padding(horizontal = 2.dp)
+            )
+
+            Text(
+                text = "离线本地包:",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = StatusOkGreen
+            )
+            Button(
+                onClick = onExportLocalPackZip,
+                enabled = canExport && !localPackProgress.running,
+                colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(13.dp), tint = Color.White)
+                Spacer(modifier = Modifier.width(3.dp))
+                Text(
+                    text = if (localPackProgress.running) "正在打包..." else "打包离线ZIP",
+                    fontSize = 11.sp,
+                    color = Color.White
+                )
+            }
+            OutlinedButton(
+                onClick = onCopyClanUri,
+                border = BorderStroke(1.dp, StatusOkGreen.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusOkGreen),
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("复制clan://", fontSize = 11.sp)
+            }
+        }
+
+        if (localPackProgress.running || localPackProgress.lastSummary.isNotBlank()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    if (localPackProgress.running) {
+                        val frac = if (localPackProgress.total > 0) {
+                            (localPackProgress.completed.toFloat() / localPackProgress.total.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "${localPackProgress.completed}/${localPackProgress.total} · ${localPackProgress.stageText}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Text(
+                            text = "📦 ${localPackProgress.lastSummary} · 解压至 /sdcard/TVBox/ 填 clan://localhost/TVBox/duo.json",
+                            fontSize = 11.sp,
+                            color = StatusOkGreen
+                        )
+                    }
+                }
             }
         }
 

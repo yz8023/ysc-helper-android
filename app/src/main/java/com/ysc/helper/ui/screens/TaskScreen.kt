@@ -372,8 +372,13 @@ fun TaskScreen(
                     listOf(
                         "影视多仓订阅" to lanShareState.vodUrl,
                         "Biecuile(.bcl)" to lanShareState.vodBclUrl,
-                        "直播源 M3U" to lanShareState.liveM3uUrl,
-                        "直播源 TXT" to lanShareState.liveTxtUrl
+                        "离线本地包ZIP" to lanShareState.localPackZipUrl,
+                        "优选直播 M3U" to lanShareState.liveM3uUrl,
+                        "优选直播 TXT" to lanShareState.liveTxtUrl,
+                        "漫剧/短剧多仓" to lanShareState.duanjuJsonUrl,
+                        "漫剧/短剧BCL" to lanShareState.duanjuBclUrl,
+                        "异次元漫画源" to lanShareState.comicYiciyuanUrl,
+                        "开源阅读漫画" to lanShareState.comicLegadoUrl
                     ).forEach { (label, url) ->
                         Row(
                             modifier = Modifier

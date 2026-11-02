@@ -86,16 +86,20 @@ class ProbeHttpClient(
 
     /**
      * 协程可取消的异步流式抓取：
-     * - 支持动态超时时间
+     * - 支持动态超时时间、自定义请求头、POST 请求体与按需字节上限（如本地包下载 spider JAR）
      * - 精确测量 TTFB（首字节响应头到达耗时）与总下载耗时
-     * - 严格限制读取字节数 <= 4MB
      * - 协程取消时立即调用 Call.cancel() 释放底层 Socket
      */
     suspend fun fetch(
         rawUrl: String,
         connectTimeoutMs: Long = 4500L,
         readTimeoutMs: Long = 5500L,
-        httpsOnly: Boolean = false
+        httpsOnly: Boolean = false,
+        headers: Map<String, String> = emptyMap(),
+        method: String = "GET",
+        postBodyBytes: ByteArray? = null,
+        postContentType: String = "application/json; charset=UTF-8",
+        maxResponseBytes: Int = MAX_RESPONSE_BYTES
     ): HttpFetchOutcome {
         val validation = UrlSecurityValidator.validateAndPrepareUrl(rawUrl, httpsOnly = httpsOnly)
         if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
@@ -109,12 +113,23 @@ class ProbeHttpClient(
             .callTimeout(connectTimeoutMs + readTimeoutMs + 1500L, TimeUnit.MILLISECONDS)
             .build()
 
-        val request = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(valid.asciiUrl)
             .header("User-Agent", TVBOX_USER_AGENT)
             .header("Accept", "application/json, text/plain, */*")
-            .get()
-            .build()
+
+        for ((k, v) in headers) {
+            if (k.isNotBlank()) reqBuilder.header(k, v)
+        }
+
+        if (method.equals("POST", ignoreCase = true)) {
+            val mediaType = okhttp3.MediaType.run { postContentType.toMediaTypeOrNull() }
+            val body = okhttp3.RequestBody.run { (postBodyBytes ?: ByteArray(0)).toRequestBody(mediaType) }
+            reqBuilder.post(body)
+        } else {
+            reqBuilder.get()
+        }
+        val request = reqBuilder.build()
 
         val startNs = System.nanoTime()
 
@@ -170,13 +185,13 @@ class ProbeHttpClient(
 
                         // 若 Content-Length 已知且超过上限，直接断流拒绝下载
                         val declaredLength = body.contentLength()
-                        if (declaredLength > MAX_RESPONSE_BYTES) {
+                        if (declaredLength > maxResponseBytes) {
                             if (cont.isActive) {
                                 cont.resume(
                                     HttpFetchOutcome(
                                         ok = false,
                                         statusCode = code,
-                                        error = "响应体积超限 (${declaredLength / 1024}KB > 4096KB)"
+                                        error = "响应体积超限 (${declaredLength / 1024}KB > ${maxResponseBytes / 1024}KB)"
                                     )
                                 )
                             }
@@ -195,12 +210,12 @@ class ProbeHttpClient(
                                 val r = input.read(buf)
                                 if (r == -1) break
                                 totalRead += r
-                                if (totalRead > MAX_RESPONSE_BYTES) {
+                                if (totalRead > maxResponseBytes) {
                                     cont.resume(
                                         HttpFetchOutcome(
                                             ok = false,
                                             statusCode = code,
-                                            error = "流式下载超限 (>4MB)，已阻断防止内存溢出"
+                                            error = "流式下载超限 (>${maxResponseBytes / (1024 * 1024)}MB)，已阻断防止内存溢出"
                                         )
                                     )
                                     return
@@ -265,7 +280,8 @@ class ProbeHttpClient(
         connectTimeoutMs: Long = 3200L,
         readTimeoutMs: Long = 3500L,
         httpsOnly: Boolean = false,
-        useRangeHeader: Boolean = false
+        useRangeHeader: Boolean = false,
+        customUserAgent: String = ""
     ): StreamPrefixOutcome {
         val validation = UrlSecurityValidator.validateAndPrepareUrl(rawUrl, httpsOnly = httpsOnly)
         if (validation is UrlSecurityValidator.ValidationResult.Invalid) {
@@ -281,7 +297,7 @@ class ProbeHttpClient(
 
         val reqBuilder = Request.Builder()
             .url(valid.asciiUrl)
-            .header("User-Agent", TVBOX_USER_AGENT)
+            .header("User-Agent", customUserAgent.ifBlank { TVBOX_USER_AGENT })
             .header("Accept", "*/*")
         if (useRangeHeader && maxBytes > 0) {
             reqBuilder.header("Range", "bytes=0-${maxBytes - 1}")

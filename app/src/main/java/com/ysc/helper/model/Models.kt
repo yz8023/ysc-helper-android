@@ -371,7 +371,10 @@ data class LiveChannelItem(
     val ttfbMs: Long = 0L,
     val isHttps: Boolean = false,
     val logoUrl: String = "",
-    val note: String = ""
+    val note: String = "",
+    val userAgent: String = "",
+    val referer: String = "",
+    val cencKeyHex: String = ""
 )
 
 @Serializable
@@ -462,8 +465,13 @@ data class LanShareState(
 ) {
     val vodUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.json" else ""
     val vodBclUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.bcl" else ""
+    val localPackZipUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/localpack.zip" else ""
     val liveM3uUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.m3u" else ""
     val liveTxtUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.txt" else ""
+    val duanjuJsonUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/duanju.json" else ""
+    val duanjuBclUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/duanju.bcl" else ""
+    val comicYiciyuanUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/comic_yiciyuan.json" else ""
+    val comicLegadoUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/comic_legado.json" else ""
 }
 
 data class FilterState(
@@ -471,4 +479,107 @@ data class FilterState(
     val kind: RepoKind? = null,
     val availableOnly: Boolean? = null,
     val speedGrade: SpeedGrade? = null
+)
+
+/* ==================== V4.0 新增：离线本地包 / 漫画源 / 短剧漫剧源 领域模型 ==================== */
+
+data class LocalPackProgress(
+    val running: Boolean = false,
+    val stageText: String = "",
+    val completed: Int = 0,
+    val total: Int = 0,
+    val lastSummary: String = ""
+)
+
+@Serializable
+enum class ComicSourceOrigin(val label: String) {
+    YICIYUAN("异次元图源"),
+    LEGADO("开源阅读漫画")
+}
+
+@Serializable
+data class ComicSourceItem(
+    val id: String,
+    val name: String,
+    val group: String = "漫画",
+    val url: String,
+    val normalizedUrl: String,
+    val origin: ComicSourceOrigin = ComicSourceOrigin.YICIYUAN,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val httpUserAgent: String = "",
+    val searchUrlRule: String = "",
+    val rawJsonText: String = "",
+    val errorNote: String = ""
+)
+
+@Serializable
+data class ComicScanSnapshot(
+    val timestamp: Long = 0L,
+    val durationMs: Long = 0L,
+    val totalDiscovered: Int = 0,
+    val availableCount: Int = 0,
+    val filteredAdultCount: Int = 0,
+    val items: List<ComicSourceItem> = emptyList()
+)
+
+@Serializable
+data class DramaProviderHealth(
+    val providerId: String,
+    val name: String,
+    val tag: String,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val sampleCount: Int = 0,
+    val note: String = ""
+)
+
+@Serializable
+data class DramaItem(
+    val id: String,
+    val providerId: String,
+    val providerName: String,
+    val sourceId: String,
+    val title: String,
+    val coverUrl: String = "",
+    val category: String = "短剧",
+    val episodeCount: Int = 0,
+    val remark: String = "",
+    val intro: String = ""
+)
+
+@Serializable
+data class DramaEpisode(
+    val index: Int,
+    val title: String,
+    val playTokenOrUrl: String,
+    val referer: String = "",
+    val userAgent: String = "",
+    val cencKeyHex: String = ""
+)
+
+@Serializable
+data class DramaExportRepoItem(
+    val name: String,
+    val url: String,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val siteCount: Int = 0,
+    val note: String = ""
+)
+
+data class DramaHubState(
+    val probing: Boolean = false,
+    val loadingCatalog: Boolean = false,
+    val loadingDetail: Boolean = false,
+    val resolvingPlay: Boolean = false,
+    val selectedCategory: String = "漫剧",
+    val selectedProviderFilter: String = "all",
+    val searchKeyword: String = "",
+    val providers: List<DramaProviderHealth> = emptyList(),
+    val exportRepos: List<DramaExportRepoItem> = emptyList(),
+    val dramas: List<DramaItem> = emptyList(),
+    val selectedDrama: DramaItem? = null,
+    val episodes: List<DramaEpisode> = emptyList(),
+    val statusNote: String = ""
 )

@@ -94,6 +94,39 @@ object TvBoxPayloadParser {
         return null
     }
 
+    /**
+     * V4.0 离线本地包专用：将任意混淆/隐写/加密/带注释的原始响应字节解包为标准可解析 JsonObject
+     */
+    fun decodeToJsonObject(rawBytes: ByteArray): JsonObject? {
+        if (rawBytes.isEmpty()) return null
+        val rawText = String(rawBytes, StandardCharsets.UTF_8)
+            .removePrefix("\uFEFF")
+            .trim()
+
+        if (rawText.startsWith("{")) {
+            tryParseStrictJsonObject(rawText)?.let { return it }
+        }
+        if (rawText.contains('{')) {
+            val stripped = stripCommentsAndTrailingCommas(rawText)
+            val firstBrace = stripped.indexOf('{')
+            if (firstBrace >= 0) {
+                tryParseStrictJsonObject(stripped.substring(firstBrace))?.let { return it }
+            }
+        }
+        decodeStegoAfterDoubleStar(rawBytes)?.let { decoded ->
+            parseDecodedJsonText(decoded)?.let { return it }
+        }
+        if (rawText.startsWith("2423", ignoreCase = true)) {
+            decryptCatVodAesHex(rawText)?.let { decrypted ->
+                parseDecodedJsonText(decrypted)?.let { return it }
+            }
+        }
+        decodePureBase64(rawText)?.let { decoded ->
+            parseDecodedJsonText(decoded)?.let { return it }
+        }
+        return null
+    }
+
     private fun parseDecodedJsonText(text: String): JsonObject? {
         val clean = text.removePrefix("\uFEFF").trim()
         tryParseStrictJsonObject(clean)?.let { return it }

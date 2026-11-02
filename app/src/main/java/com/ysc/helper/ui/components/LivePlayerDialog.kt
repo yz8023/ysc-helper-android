@@ -242,20 +242,20 @@ fun LivePlayerDialog(
         lastInteractionTick = System.currentTimeMillis()
     }
 
-    // 定制低延迟高兼容 ExoPlayer 实例
-    val exoPlayer = remember(context) {
-        val app = context.applicationContext as YscApplication
+    // 定制低延迟高兼容 ExoPlayer 实例（支持按频道/剧集动态切换专属 User-Agent 与 Referer）
+    val app = remember(context) { context.applicationContext as YscApplication }
+    val dataSourceFactory = remember(context) {
         val okClient = app.probeHttpClient.createExoPlayerOkHttpClient()
-        val dataSourceFactory = OkHttpDataSource.Factory(okClient)
+        OkHttpDataSource.Factory(okClient)
             .setUserAgent(app.probeHttpClient.defaultTvBoxUserAgent())
-
-        // 允许非 IDR 关键帧与快速访问单元检测，解决大量地方台 MPEG-TS / HLS 首屏黑屏等待 5-8s 的痛点
+    }
+    val extractorsFactory = remember {
         val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
             DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setTsExtractorFlags(tsFlags)
+        DefaultExtractorsFactory().setTsExtractorFlags(tsFlags)
+    }
 
-        // 低延迟极速起播缓冲策略（650ms 起播，兼顾弱网抗抖动）
+    val exoPlayer = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 6_000,   // minBufferMs
@@ -283,26 +283,38 @@ fun LivePlayerDialog(
         exoPlayer.volume = if (isMuted) 0f else 1f
     }
 
-    // 切换频道或线路时平滑装填直播流（配置低延迟 LiveConfiguration）
-    LaunchedEffect(currentItem.url) {
+    // 切换频道或短剧分集时平滑装填媒体流（动态注入专属 UA/Referer，自动区分直播流与点播分集）
+    LaunchedEffect(currentItem.url, currentItem.userAgent, currentItem.referer) {
         isBuffering = true
         playbackError = null
         decodedResolution = ""
         decodedCodecInfo = ""
         bumpOsd()
 
-        val liveConfig = MediaItem.LiveConfiguration.Builder()
-            .setTargetOffsetMs(2_500L)
-            .setMinPlaybackSpeed(0.97f)
-            .setMaxPlaybackSpeed(1.04f)
-            .build()
+        dataSourceFactory.setUserAgent(
+            currentItem.userAgent.ifBlank { app.probeHttpClient.defaultTvBoxUserAgent() }
+        )
+        val reqProps = HashMap<String, String>()
+        if (currentItem.referer.isNotBlank()) {
+            reqProps["Referer"] = currentItem.referer
+        }
+        dataSourceFactory.setDefaultRequestProperties(reqProps)
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(currentItem.url)
-            .setLiveConfiguration(liveConfig)
-            .build()
+        val isVodClip = currentItem.url.substringBefore('?').endsWith(".mp4", ignoreCase = true) ||
+            currentItem.groupName.contains("短剧") ||
+            currentItem.groupName.contains("漫剧")
 
-        exoPlayer.setMediaItem(mediaItem)
+        val itemBuilder = MediaItem.Builder().setUri(currentItem.url)
+        if (!isVodClip) {
+            val liveConfig = MediaItem.LiveConfiguration.Builder()
+                .setTargetOffsetMs(2_500L)
+                .setMinPlaybackSpeed(0.97f)
+                .setMaxPlaybackSpeed(1.04f)
+                .build()
+            itemBuilder.setLiveConfiguration(liveConfig)
+        }
+
+        exoPlayer.setMediaItem(itemBuilder.build())
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
@@ -392,6 +404,11 @@ fun LivePlayerDialog(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                } else if (playbackState == Player.STATE_ENDED) {
+                    // 短剧/漫剧分集播完自动无缝连播下一集
+                    if (currentItem.groupName.contains("短剧") || currentItem.groupName.contains("漫剧")) {
+                        onNextChannel()
+                    }
                 }
             }
 

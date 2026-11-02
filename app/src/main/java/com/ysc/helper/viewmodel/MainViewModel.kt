@@ -6,14 +6,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ysc.helper.YscApplication
 import com.ysc.helper.data.local.ScanHistoryEntity
+import com.ysc.helper.duanju.ShortDramaEngine
 import com.ysc.helper.live.LivePlaylistParser
 import com.ysc.helper.model.BiecuileExporter
+import com.ysc.helper.model.ComicScanSnapshot
+import com.ysc.helper.model.ComicSourceItem
+import com.ysc.helper.model.ComicSourceOrigin
+import com.ysc.helper.model.DramaEpisode
+import com.ysc.helper.model.DramaHubState
+import com.ysc.helper.model.DramaItem
 import com.ysc.helper.model.ExportedUrlsConfig
 import com.ysc.helper.model.FilterState
 import com.ysc.helper.model.LanShareState
 import com.ysc.helper.model.LiveChannelGroup
 import com.ysc.helper.model.LiveChannelItem
 import com.ysc.helper.model.LiveScanSnapshot
+import com.ysc.helper.model.LocalPackProgress
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
@@ -53,6 +61,8 @@ enum class AppTab(val title: String) {
     TASK("任务"),
     VOD_RESULT("影视源"),
     LIVE("直播源"),
+    DRAMA("漫短剧"),
+    COMIC("漫画源"),
     HISTORY("历史")
 }
 
@@ -191,6 +201,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = yscApp.repository
     private val probeEngine = yscApp.probeEngine
     private val liveProbeEngine = yscApp.liveProbeEngine
+    private val localPackager = yscApp.localPackager
+    private val comicEngine = yscApp.comicEngine
+    private val shortDramaEngine = yscApp.shortDramaEngine
     private val threadPoolManager = yscApp.threadPoolManager
     private val httpClient = yscApp.probeHttpClient
 
@@ -252,6 +265,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _playingLiveItem = MutableStateFlow<LiveChannelItem?>(null)
     val playingLiveItem: StateFlow<LiveChannelItem?> = _playingLiveItem.asStateFlow()
+
+    // ==================== V4.0 新增：离线本地包 / 漫画源 / 漫短剧源 状态 ====================
+    private val _localPackProgress = MutableStateFlow(LocalPackProgress())
+    val localPackProgress: StateFlow<LocalPackProgress> = _localPackProgress.asStateFlow()
+
+    @Volatile
+    private var cachedLocalPackZipBytes: ByteArray? = null
+
+    private val _isComicRunning = MutableStateFlow(false)
+    val isComicRunning: StateFlow<Boolean> = _isComicRunning.asStateFlow()
+
+    private val _comicProgress = MutableStateFlow(ScanProgress())
+    val comicProgress: StateFlow<ScanProgress> = _comicProgress.asStateFlow()
+
+    private val _comicSnapshot = MutableStateFlow<ComicScanSnapshot?>(null)
+    val comicSnapshot: StateFlow<ComicScanSnapshot?> = _comicSnapshot.asStateFlow()
+
+    private val _comicKeyword = MutableStateFlow("")
+    val comicKeyword: StateFlow<String> = _comicKeyword.asStateFlow()
+
+    private val _comicOriginFilter = MutableStateFlow<ComicSourceOrigin?>(null)
+    val comicOriginFilter: StateFlow<ComicSourceOrigin?> = _comicOriginFilter.asStateFlow()
+
+    private val _comicOnlyAvailable = MutableStateFlow(true)
+    val comicOnlyAvailable: StateFlow<Boolean> = _comicOnlyAvailable.asStateFlow()
+
+    private val _dramaHubState = MutableStateFlow(DramaHubState())
+    val dramaHubState: StateFlow<DramaHubState> = _dramaHubState.asStateFlow()
+
+    private var activeComicJob: Job? = null
+    private var dramaInitialized = false
 
     private val _lanShareState = MutableStateFlow(LanShareState())
     val lanShareState: StateFlow<LanShareState> = _lanShareState.asStateFlow()
@@ -321,6 +365,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: AppTab) {
         _activeTab.value = tab
+        if (tab == AppTab.DRAMA && !dramaInitialized) {
+            dramaInitialized = true
+            refreshDramaHubAndProbes()
+        }
     }
 
     fun updateBatchInputText(text: String) {
@@ -869,6 +917,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stepLivePlayerChannel(delta: Int) {
         val cur = _playingLiveItem.value ?: return
+        // V4.0 短剧/漫剧分集连播支持：按「上一集/下一集」或单集播完自动无缝切集
+        if (cur.id.startsWith("drama-ep:")) {
+            val hub = _dramaHubState.value
+            val drama = hub.selectedDrama ?: return
+            val eps = hub.episodes
+            if (eps.isEmpty()) return
+            val curEpIndex = cur.id.substringAfterLast(':').toIntOrNull() ?: 1
+            val pos = eps.indexOfFirst { it.index == curEpIndex }.coerceAtLeast(0)
+            val nextPos = (pos + delta).coerceIn(0, eps.lastIndex)
+            if (nextPos != pos) {
+                playDramaEpisode(drama, eps[nextPos])
+            }
+            return
+        }
+
         val snap = _liveSnapshot.value ?: return
         // 按每个标准频道取首条可用源组成换台序列，确保按「上一台/下一台」不会停留在同台重复源上
         val uniqueChannels = LinkedHashMap<String, LiveChannelItem>()
@@ -887,7 +950,376 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _playingLiveItem.value = list[nextIdx]
     }
 
-    // ==================== V3.1 局域网一键推送电视/盒子订阅服务 ====================
+    // ==================== V4.0 全量离线本地包 (.zip) 导出 ====================
+    fun writeLocalPackZipToUri(targetUri: Uri) {
+        if (_localPackProgress.value.running) {
+            emitToast("离线本地包正在构建中，请稍候")
+            return
+        }
+        val rootsSnap = _roots.value
+        val exportedSnap = _exportedConfig.value
+        if (rootsSnap.isEmpty() && (exportedSnap == null || exportedSnap.urls.isEmpty())) {
+            emitToast("请先扫描验证出可用影视源后再打包离线包")
+            return
+        }
+
+        _localPackProgress.value = LocalPackProgress(running = true, stageText = "准备构建离线本地包...", completed = 0, total = 5)
+        startTelemetryTicker()
+
+        viewModelScope.launch {
+            try {
+                val liveGroups = _liveSnapshot.value?.groups.orEmpty()
+                val chosenLiveUrls = _selectedLiveUrls.value.ifEmpty {
+                    liveGroups.flatMapTo(LinkedHashSet()) { LivePlaylistParser.selectOptimalUrlsForGroup(it) }
+                }
+
+                val report = localPackager.buildFullLocalPackToBytes(
+                    roots = rootsSnap,
+                    fallbackExported = exportedSnap,
+                    liveGroups = liveGroups,
+                    selectedLiveUrls = chosenLiveUrls,
+                    httpsOnly = settings.value.httpsOnly,
+                    onProgress = { stage, cur, tot ->
+                        _localPackProgress.value = LocalPackProgress(
+                            running = true,
+                            stageText = stage,
+                            completed = cur,
+                            total = tot
+                        )
+                    }
+                )
+
+                cachedLocalPackZipBytes = report.zipBytes
+
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                        out.write(report.zipBytes)
+                        out.flush()
+                    } ?: error("无法打开目标 ZIP 文件输出流")
+                }
+
+                val summary = "已打包 ${report.repoCount} 单仓 + ${report.jarCount} 个JAR插件 + ${report.liveChannelCount} 直播台 (${report.zipBytes.size / 1024}KB)"
+                _localPackProgress.value = LocalPackProgress(
+                    running = false,
+                    lastSummary = summary
+                )
+                emitToast("离线包导出成功！解压至根目录填 clan://localhost/TVBox/duo.json 即可")
+            } catch (e: Exception) {
+                _localPackProgress.value = LocalPackProgress(running = false)
+                emitToast("离线包构建失败：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
+    // ==================== V4.0 双格式漫画图源（异次元 + 开源阅读）抓取与导出 ====================
+    fun startComicScan() {
+        if (_isComicRunning.value || _isRunning.value || _isLiveRunning.value) {
+            emitToast("当前已有扫描任务正在运行")
+            return
+        }
+        val currentSettings = settings.value
+        yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
+        _isComicRunning.value = true
+        startTelemetryTicker()
+
+        activeComicJob = viewModelScope.launch {
+            try {
+                val extraUrls = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
+                    .map { it.url }
+                    .filter { u ->
+                        val low = u.lowercase(Locale.ROOT)
+                        low.contains("comic") || low.contains("legado") || low.contains("booksource") || low.endsWith(".txt") || low.endsWith(".json")
+                    }
+
+                val snap = comicEngine.executeComicScan(
+                    extraFeedUrls = extraUrls,
+                    settings = currentSettings,
+                    onProgress = { prog -> _comicProgress.value = prog }
+                )
+                _comicSnapshot.value = snap
+                val yiciOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.YICIYUAN }
+                val legOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.LEGADO }
+                emitToast("漫画源测速完成：异次元可用 $yiciOk 条 · 开源阅读可用 $legOk 条（已自动净化 ${snap.filteredAdultCount} 条不良源）")
+            } catch (_: CancellationException) {
+                httpClient.cancelAllCalls()
+                _comicProgress.value = _comicProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
+                emitToast("已停止漫画源扫描")
+            } catch (e: Exception) {
+                _comicProgress.value = _comicProgress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
+                emitToast("漫画源扫描出错：${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                _isComicRunning.value = false
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
+    fun cancelComicScan() {
+        if (!_isComicRunning.value) return
+        httpClient.cancelAllCalls()
+        activeComicJob?.cancel()
+    }
+
+    fun updateComicKeyword(q: String) {
+        _comicKeyword.value = q
+    }
+
+    fun updateComicOriginFilter(origin: ComicSourceOrigin?) {
+        _comicOriginFilter.value = origin
+    }
+
+    fun toggleComicOnlyAvailable() {
+        _comicOnlyAvailable.value = !_comicOnlyAvailable.value
+    }
+
+    fun getExportComicJsonOrNull(origin: ComicSourceOrigin): String? {
+        val snap = _comicSnapshot.value ?: return null
+        val okItems = snap.items.filter { it.available && it.origin == origin }
+        if (okItems.isEmpty()) {
+            emitToast("暂无可用的「${origin.label}」，请先点击抓取验证")
+            return null
+        }
+        return comicEngine.buildExportJson(okItems, origin)
+    }
+
+    fun writeExportComicJsonToUri(targetUri: Uri, origin: ComicSourceOrigin) {
+        val jsonText = getExportComicJsonOrNull(origin) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(jsonText.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开漫画源导出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    emitToast("${origin.label} JSON 导出成功")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    emitToast("漫画源导出失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    // ==================== V4.0 绿色短剧 / 漫剧 聚合搜看与双格式导出 ====================
+    fun refreshDramaHubAndProbes() {
+        val cur = _dramaHubState.value
+        if (cur.probing) return
+        _dramaHubState.value = cur.copy(
+            probing = true,
+            loadingCatalog = true,
+            statusNote = "正在多线程并发体检绿色漫剧/短剧直连源与TVBox接口仓..."
+        )
+        viewModelScope.launch {
+            try {
+                val (providers, exportRepos) = shortDramaEngine.probeProvidersAndExportRepos(
+                    httpsOnly = settings.value.httpsOnly
+                )
+                val dramas = if (cur.searchKeyword.isNotBlank()) {
+                    shortDramaEngine.searchDramas(cur.searchKeyword, cur.selectedProviderFilter)
+                } else {
+                    shortDramaEngine.browseDramas(cur.selectedCategory, cur.selectedProviderFilter)
+                }
+                val okProvCnt = providers.count { it.available }
+                val okRepoCnt = exportRepos.count { it.available }
+                _dramaHubState.value = _dramaHubState.value.copy(
+                    probing = false,
+                    loadingCatalog = false,
+                    providers = providers,
+                    exportRepos = exportRepos,
+                    dramas = dramas,
+                    statusNote = "直连源在线 $okProvCnt/${providers.size} · 可导出短剧仓 $okRepoCnt 条 · 当前展示 ${dramas.size} 部"
+                )
+            } catch (e: Exception) {
+                _dramaHubState.value = _dramaHubState.value.copy(
+                    probing = false,
+                    loadingCatalog = false,
+                    statusNote = "加载异常：${e.message ?: e.javaClass.simpleName}"
+                )
+            }
+        }
+    }
+
+    fun selectDramaCategory(category: String) {
+        val cur = _dramaHubState.value
+        _dramaHubState.value = cur.copy(
+            selectedCategory = category,
+            searchKeyword = "",
+            loadingCatalog = true,
+            statusNote = "正在加载「$category」剧单..."
+        )
+        viewModelScope.launch {
+            val list = runCatching {
+                shortDramaEngine.browseDramas(category, _dramaHubState.value.selectedProviderFilter)
+            }.getOrDefault(emptyList())
+            _dramaHubState.value = _dramaHubState.value.copy(
+                loadingCatalog = false,
+                dramas = list,
+                statusNote = "「$category」共加载 ${list.size} 部剧集"
+            )
+        }
+    }
+
+    fun selectDramaProviderFilter(providerId: String) {
+        val cur = _dramaHubState.value
+        _dramaHubState.value = cur.copy(
+            selectedProviderFilter = providerId,
+            loadingCatalog = true
+        )
+        viewModelScope.launch {
+            val kw = _dramaHubState.value.searchKeyword
+            val list = runCatching {
+                if (kw.isNotBlank()) {
+                    shortDramaEngine.searchDramas(kw, providerId)
+                } else {
+                    shortDramaEngine.browseDramas(_dramaHubState.value.selectedCategory, providerId)
+                }
+            }.getOrDefault(emptyList())
+            _dramaHubState.value = _dramaHubState.value.copy(
+                loadingCatalog = false,
+                dramas = list,
+                statusNote = "筛选完成：共 ${list.size} 部剧集"
+            )
+        }
+    }
+
+    fun updateDramaKeyword(keyword: String) {
+        _dramaHubState.value = _dramaHubState.value.copy(searchKeyword = keyword)
+    }
+
+    fun submitDramaSearch() {
+        val cur = _dramaHubState.value
+        val kw = cur.searchKeyword.trim()
+        if (kw.isEmpty()) {
+            selectDramaCategory(cur.selectedCategory)
+            return
+        }
+        _dramaHubState.value = cur.copy(
+            loadingCatalog = true,
+            statusNote = "正在多源并发搜索「$kw」..."
+        )
+        viewModelScope.launch {
+            val list = runCatching {
+                shortDramaEngine.searchDramas(kw, _dramaHubState.value.selectedProviderFilter)
+            }.getOrDefault(emptyList())
+            _dramaHubState.value = _dramaHubState.value.copy(
+                loadingCatalog = false,
+                dramas = list,
+                statusNote = "搜索「$kw」共命中 ${list.size} 部漫剧/短剧"
+            )
+        }
+    }
+
+    fun openDramaEpisodes(drama: DramaItem) {
+        _dramaHubState.value = _dramaHubState.value.copy(
+            selectedDrama = drama,
+            episodes = emptyList(),
+            loadingDetail = true
+        )
+        viewModelScope.launch {
+            val eps = runCatching { shortDramaEngine.loadEpisodes(drama) }.getOrDefault(emptyList())
+            _dramaHubState.value = _dramaHubState.value.copy(
+                loadingDetail = false,
+                episodes = eps
+            )
+            if (eps.isEmpty()) {
+                emitToast("该剧集暂未返回可用分集列表")
+            }
+        }
+    }
+
+    fun closeDramaEpisodes() {
+        _dramaHubState.value = _dramaHubState.value.copy(
+            selectedDrama = null,
+            episodes = emptyList(),
+            loadingDetail = false
+        )
+    }
+
+    fun playDramaEpisode(drama: DramaItem, episode: DramaEpisode) {
+        if (_dramaHubState.value.resolvingPlay) return
+        _dramaHubState.value = _dramaHubState.value.copy(resolvingPlay = true)
+        viewModelScope.launch {
+            try {
+                val resolved = shortDramaEngine.resolvePlayableEpisode(drama, episode)
+                _playingLiveItem.value = LiveChannelItem(
+                    id = "drama-ep:${drama.id}:${resolved.index}",
+                    name = "${drama.title} · ${resolved.title}",
+                    canonicalKey = drama.id,
+                    url = resolved.playTokenOrUrl,
+                    groupName = "漫剧短剧 · ${drama.providerName}",
+                    ok = true,
+                    quality = "HD",
+                    isHttps = resolved.playTokenOrUrl.startsWith("https://", ignoreCase = true),
+                    logoUrl = drama.coverUrl,
+                    userAgent = resolved.userAgent,
+                    referer = resolved.referer,
+                    cencKeyHex = resolved.cencKeyHex
+                )
+            } catch (e: Exception) {
+                emitToast(e.message ?: "解析播放地址失败")
+            } finally {
+                _dramaHubState.value = _dramaHubState.value.copy(resolvingPlay = false)
+            }
+        }
+    }
+
+    fun getExportDramaJsonOrNull(): String? {
+        val ok = _dramaHubState.value.exportRepos.filter { it.available }
+        if (ok.isEmpty()) {
+            emitToast("请先等待短剧接口仓测速完成")
+            return null
+        }
+        return shortDramaEngine.buildTvBoxExportJson(ok)
+    }
+
+    fun getExportDramaBclOrNull(): String? {
+        val ok = _dramaHubState.value.exportRepos.filter { it.available }
+        if (ok.isEmpty()) {
+            emitToast("请先等待短剧接口仓测速完成")
+            return null
+        }
+        return shortDramaEngine.buildBiecuileExportJson(ok)
+    }
+
+    fun writeExportDramaJsonToUri(targetUri: Uri) {
+        val text = getExportDramaJsonOrNull() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开文件输出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) { emitToast("短剧/漫剧 TVBox 配置导出成功") }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { emitToast("导出失败：${err.message}") }
+            }
+        }
+    }
+
+    fun writeExportDramaBclToUri(targetUri: Uri) {
+        val text = getExportDramaBclOrNull() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开 .bcl 文件输出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) { emitToast("短剧/漫剧 BCL 配置导出成功") }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { emitToast("BCL 导出失败：${err.message}") }
+            }
+        }
+    }
+
+    // ==================== V4.0 全生态局域网一键推送电视/盒子订阅服务 ====================
     fun toggleLanShareServer() {
         val existing = lanShareServer
         if (existing != null && existing.isRunning()) {
@@ -911,6 +1343,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             vodBclProvider = {
                 getExportBclOrNull() ?: """{"app":"langhuan","version":1,"sources":[],"exportedAt":""}"""
             },
+            localPackZipProvider = {
+                cachedLocalPackZipBytes
+            },
             liveM3uProvider = {
                 getExportM3uOrNull() ?: run {
                     val snap = _liveSnapshot.value ?: return@run "#EXTM3U\n"
@@ -928,6 +1363,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     LivePlaylistParser.buildTvBoxTxtPlaylist(snap.groups, autoBest)
                 }
+            },
+            duanjuJsonProvider = {
+                val ok = _dramaHubState.value.exportRepos.filter { it.available }
+                shortDramaEngine.buildTvBoxExportJson(ok)
+            },
+            duanjuBclProvider = {
+                val ok = _dramaHubState.value.exportRepos.filter { it.available }
+                shortDramaEngine.buildBiecuileExportJson(ok)
+            },
+            comicYiciyuanProvider = {
+                val items = _comicSnapshot.value?.items?.filter { it.available && it.origin == ComicSourceOrigin.YICIYUAN }.orEmpty()
+                comicEngine.buildExportJson(items, ComicSourceOrigin.YICIYUAN)
+            },
+            comicLegadoProvider = {
+                val items = _comicSnapshot.value?.items?.filter { it.available && it.origin == ComicSourceOrigin.LEGADO }.orEmpty()
+                comicEngine.buildExportJson(items, ComicSourceOrigin.LEGADO)
             },
             onRequestServed = { count ->
                 _lanShareState.value = _lanShareState.value.copy(requestCount = count)
@@ -968,7 +1419,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopTelemetryTickerIfIdle() {
-        if (!_isRunning.value && !_isLiveRunning.value) {
+        if (!_isRunning.value && !_isLiveRunning.value && !_isComicRunning.value && !_localPackProgress.value.running) {
             telemetryJob?.cancel()
             telemetryJob = null
         }
