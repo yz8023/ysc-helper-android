@@ -463,15 +463,26 @@ data class LanShareState(
     val requestCount: Int = 0,
     val error: String = ""
 ) {
-    val vodUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.json" else ""
-    val vodBclUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/vod.bcl" else ""
-    val localPackZipUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/localpack.zip" else ""
-    val liveM3uUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.m3u" else ""
-    val liveTxtUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/live.txt" else ""
-    val duanjuJsonUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/duanju.json" else ""
-    val duanjuBclUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/duanju.bcl" else ""
-    val comicYiciyuanUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/comic_yiciyuan.json" else ""
-    val comicLegadoUrl: String get() = if (ipAddress.isNotBlank()) "http://$ipAddress:$port/comic_legado.json" else ""
+    private val effectiveHost: String
+        get() = ipAddress.ifBlank { "127.0.0.1" }
+
+    /** 同手机影视仓/TVBox 一键直连地址（走 127.0.0.1 回环，移动流量下无需 Wi-Fi 亦可使用） */
+    val loopbackAllInOneMultiUrl: String get() = "http://127.0.0.1:$port/ysc_duo.json"
+    val loopbackDirectSingleUrl: String get() = "http://127.0.0.1:$port/ysc_direct.json"
+
+    /** 局域网电视/盒子订阅地址（同一路由器 Wi-Fi / 有线网使用） */
+    val lanAllInOneMultiUrl: String get() = "http://$effectiveHost:$port/ysc_duo.json"
+    val lanDirectSingleUrl: String get() = "http://$effectiveHost:$port/ysc_direct.json"
+
+    val vodUrl: String get() = "http://$effectiveHost:$port/vod.json"
+    val vodBclUrl: String get() = "http://$effectiveHost:$port/vod.bcl"
+    val localPackZipUrl: String get() = "http://$effectiveHost:$port/localpack.zip"
+    val liveM3uUrl: String get() = "http://$effectiveHost:$port/live.m3u"
+    val liveTxtUrl: String get() = "http://$effectiveHost:$port/live.txt"
+    val duanjuJsonUrl: String get() = "http://$effectiveHost:$port/duanju.json"
+    val duanjuBclUrl: String get() = "http://$effectiveHost:$port/duanju.bcl"
+    val comicYiciyuanUrl: String get() = "http://$effectiveHost:$port/comic_yiciyuan.json"
+    val comicLegadoUrl: String get() = "http://$effectiveHost:$port/comic_legado.json"
 }
 
 data class FilterState(
@@ -568,6 +579,26 @@ data class DramaExportRepoItem(
     val note: String = ""
 )
 
+@Serializable
+data class DramaWatchRecord(
+    val drama: DramaItem,
+    val lastEpisodeIndex: Int,
+    val lastEpisodeTitle: String,
+    val lastPositionMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+data class DramaPlaybackSession(
+    val drama: DramaItem,
+    val episodes: List<DramaEpisode>,
+    val currentEpisode: DramaEpisode,
+    val resolvedStreamUrl: String,
+    val referer: String = "",
+    val userAgent: String = "",
+    val resumePositionMs: Long = 0L,
+    val switchingEpisode: Boolean = false
+)
+
 data class DramaHubState(
     val probing: Boolean = false,
     val loadingCatalog: Boolean = false,
@@ -579,6 +610,8 @@ data class DramaHubState(
     val providers: List<DramaProviderHealth> = emptyList(),
     val exportRepos: List<DramaExportRepoItem> = emptyList(),
     val dramas: List<DramaItem> = emptyList(),
+    val favorites: List<DramaItem> = emptyList(),
+    val watchHistory: List<DramaWatchRecord> = emptyList(),
     val selectedDrama: DramaItem? = null,
     val episodes: List<DramaEpisode> = emptyList(),
     val statusNote: String = ""

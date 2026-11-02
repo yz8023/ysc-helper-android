@@ -17,7 +17,8 @@ import com.ysc.helper.ui.theme.YscHelperTheme
 import com.ysc.helper.viewmodel.MainViewModel
 
 /**
- * 纯原生 Jetpack Compose 主入口 Activity（V4.0 全能版：支持离线包.zip / TVBox.json / .bcl / .m3u / 双格式漫画图源导出）
+ * 纯原生 Jetpack Compose 主入口 Activity
+ * V4.1：新增免插件漫短剧单仓 .json 导出、影视仓一键直连网关及竖屏连续追剧引擎
  */
 class MainActivity : ComponentActivity() {
 
@@ -77,6 +78,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val saveDirectSingleJsonLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) {
+                        mainViewModel.writeStandaloneTvBoxDirectSingleToUri(targetUri)
+                    }
+                }
+
                 val saveYiciyuanComicLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
@@ -112,6 +121,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestCreateDramaBclDocument = {
                         saveDramaBclLauncher.launch("ysc_duanju_${System.currentTimeMillis() / 1000}.bcl")
+                    },
+                    onRequestCreateDirectSingleJsonDocument = {
+                        saveDirectSingleJsonLauncher.launch("ysc_tvbox_direct_manju_${System.currentTimeMillis() / 1000}.json")
                     },
                     onRequestCreateYiciyuanComicDocument = {
                         saveYiciyuanComicLauncher.launch("ysc_comic_yiciyuan_${System.currentTimeMillis() / 1000}.json")

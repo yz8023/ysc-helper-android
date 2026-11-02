@@ -7,6 +7,25 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
+    <!-- Android 11~15 包可见性声明：用于检测并一键唤起本机安装的影视仓 / TVBox / OK影视 -->
+    <queries>
+        <package android:name="com.mygithub0.tvbox0.osdX" />
+        <package android:name="com.mygithub0.tvbox0.oscX" />
+        <package android:name="com.github.tvbox.osc" />
+        <package android:name="com.github.tvbox.osc.tk" />
+        <package android:name="com.github.tvbox.osc.bh" />
+        <package android:name="com.fongmi.android.tv" />
+        <package android:name="com.fongmi.android.mobile" />
+        <package android:name="com.ok.tv.mobile" />
+        <package android:name="com.ok.tv" />
+        <package android:name="top.cyixlq.tvbox" />
+        <package android:name="com.tvbox.osc" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".YscApplication"
         android:allowBackup="false"

@@ -1,49 +1,40 @@
-# 影视仓接口助手 V4.0 全能原生版（离线本地包ZIP · 80+主流仓 · 防试音真直播 · 绿色漫短剧连播 · 双格式漫画源）
+# 影视仓接口助手 V4.1 全能原生版（影视仓一键直连网关 · 9引擎绿色漫短剧竖屏连播 · 防试音真直播 · 双格式漫画源）
 
 本项目是将原单文件 WebView 套壳实现彻底重构并持续迭代而成的 **100% 纯原生 Android 全能正式版工程**（Kotlin + Jetpack Compose Material 3 + Media3 ExoPlayer + 四层物理隔离线程池 + OkHttp + Room + WorkManager）。
 
 * **完整安全与架构深度审计白皮书**：请参阅 [`docs/AUDIT_AND_ARCHITECTURE_REPORT.md`](docs/AUDIT_AND_ARCHITECTURE_REPORT.md)
-* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v4.0.0-release.apk`（仅 **2.8 MB**，APK Signature Scheme v2 + v3 正式签名，支持 `v2.0.0 ~ v3.3.0` 直接覆盖升级）
+* **预编译正式版 APK 下载**：请前往本仓库 [Releases](../../releases) 页面下载最新已签名 `YscHelper-v4.1.0-release.apk`（仅 **2.9 MB**，APK Signature Scheme v2 + v3 正式签名，支持 `v2.0.0 ~ v4.0.0` 直接覆盖升级）
 
 ---
 
-## 一、V4.0 全能版五大核心升级
+## 一、V4.1 核心升级与真机痛点根治
 
-### 1. 完整版 TVBox / 影视仓离线本地包构建器（`TvBoxLocalPackager`）
-- **一键生成完整离线 `.zip` 包**：自动并发拉取已测速优选的单仓接口，将图片隐写（`**`）、CatVod AES-128-CBC（`2423`）、Base64 混淆配置彻底解包还原为标准 UTF-8 明文 JSON；
-- **Spider `.jar` 爬虫插件与相对依赖本地化**：自动并发下载核心 `spider` `.jar` 插件与相对路径扩展规则（`./ext`），重算真实 MD5 并重写为 `clan://localhost/TVBox/...` 本地协议；
-- **融合本地优选直播与多入口**：同步打包实测优选直播源（`TVBox/lives/live.txt` & `live.m3u`）并挂载到配置首项，同时产出 **`clan://localhost/TVBox/duo.json`**（本地多仓总入口）、**`clan://localhost/TVBox/api.json`**（最快单仓直连入口）、`TVBox/ysc_biecuile.bcl` 与中文使用说明，断网/防失联离线秒开。
+### 1. 「在影视仓 / TVBox 直接使用」三合一网关直通车（`LocalLanShareServer` + `TvBoxAppLauncher`）
+- **同手机一键直连（移动流量无 Wi-Fi 也能用）**：顶栏点击 **「影视仓直连」**，自动开启本机 `127.0.0.1:9898` 实时标准苹果CMS JSON (`type: 1`) 网关，一键复制 `http://127.0.0.1:9898/ysc_duo.json` 并自动唤起已安装的 **影视仓 / TVBox / OK影视 / 宝盒**，粘贴即可直看 **果系短剧 + 7万部AI漫剧 + 已测速影视源 + 防试音高清直播**；
+- **智能电视 / 盒子隔空直填**：同一 Wi-Fi 下自动识别请求 `Host:` 头，电视端影视仓直接填入 `http://<手机IP>:9898/ysc_duo.json` 免 U 盘同步，播放时经 `/api/play/{provider}/{id}/{ep}` 实时 `302` 重定向至真实 `.mp4` / `.m3u8` 流；
+- **免后台永久独立单仓（`ysc_tvbox_direct_manju_*.json`）**：支持导出纯原生 `type: 1` JSON VOD 免插件直连单仓（无需任何 `.jar` 爬虫），彻底关闭本助手后仍可在影视仓永久观看 7 万+ 部 AI 漫剧、爽文短剧与国漫。
 
-### 2. 2026 全网主流影视单仓与多仓种子大换血（`SourceSeedProvider`）
-- 全面更新迁移后的 2026 主备域名（`饭太硬.net`/`.art`/`fty.888484.xyz`、`肥猫.net`、`摸鱼儿.cc`、`王二小放牛娃`、`嗷呜`、`潇洒`、`南风`、`小盒子4K`、`天天开心`、`毒盒`、`天微`、`恒星`、`拾光`、`挺好`、`戏曲音乐`、`少儿益智` 等 **80+ 条高活种子 + 20 个动态聚合多仓源**），可用单仓与多仓检出量成倍提升。
+### 2. 全量 9 大绿色漫剧 / 短剧引擎矩阵（`ShortDramaEngine`）
+- 深度审计 `guoapp` 等果系及主流开源仓库，严格剔除成人/擦边与失效接口，汇聚 **9 大绿色合规源**：
+  - **AI漫剧 / 爽文短剧 / 国漫海量直连（7万+部 `.m3u8`）**：**暴风漫短剧**（AI漫剧 1.6万部 + 短剧大全）、**量子漫短剧**（AI漫剧 1.4万部 + 短剧）、**非凡短剧**（1.9万部分集连播）、**360爽文短剧**（2.6万部）；
+  - **果系原生短剧直连秒播**：**芽果（星芽短剧）**、**河果（河马剧场 720P MP4 直连）**、**猫果（七猫短剧 `qm-params` 签名直连）**、**星果（星星短剧）**、**红果漫剧片单（支持跨源智能寻片秒播）**。
 
-### 3. 直播源换血扩容 + 彻底根除「左声道/右声道测试」防盗链假流（`LiveStreamProbeEngine`）
-- **三层防试音假流净化机制**：
-  1. 解析期过滤「更新时间公告」「左右声道测试」「4K60PSDR试音」等非真实频道项；
-  2. 流探测期对重定向最终地址实时比对防盗链测试样片指纹（如 `feiyang666999/testvideo/sdr1080pvideo` 等 302 蜜罐流），命中即刻拦截；
-  3. **跨频道同源 302 蜜罐识别器（`RedirectHoneypotTracker`）**：当 `>=3` 个不同名称频道经 HTTP 301/302 跳转至同一最终流路径时自动判定为防盗链占位样片并整批剔除；
-- **专属 `http-user-agent` 全链路透传**：完整提取 `#EXTINF` 与 `#EXTVLCOPT:http-user-agent=` 并在探测、ExoPlayer 播放及 M3U 导出时全程透传；内置订阅源全面切换至 2026 活跃纯 IPv4 / 双栈源，极速模式候选池提升至 `960` 路（深度模式 `1600` 路）。
+### 3. 漫短剧专属 9:16 竖屏连续追剧播放器 + 收藏夹 & 断点续播（`ShortDramaPlayerOverlay` + `ShortDramaLibraryStore`）
+- **根治连播中断**：将漫短剧会话（`DramaPlaybackSession`）从直播播放器彻底解耦，采用 `rememberUpdatedState` 实时追踪分集并后台静默预热下一集视频流，**100% 稳定自动连播整部剧**；
+- **竖屏沉浸 & 横竖屏一键切换**：默认 `9:16` 竖屏全屏追剧，顶部一键切换 `竖屏 / 横屏`（完美兼容 16:9 横屏漫剧与国漫），支持点播进度条拖拽、`0.75x ~ 2.0x` 倍速与画面比例切换；
+- **内置浮动选集抽屉 + ⭐追剧收藏 + 毫秒级断点记忆**：播放器内随时呼出 `1-30` / `31-60` 分组选集抽屉秒切任意集；支持一键收藏剧集与自动保存最后观看集数/进度，下次点「续播」直达上次位置。
 
-### 4. 绿色漫剧 / 短剧双引擎：App 内聚合搜看秒播 + TVBox / 别催了双格式导出（`ShortDramaEngine`）
-- **App 内四源聚合免登直连秒播**：内置 **红果（漫剧 / 真人剧 / AI漫剧）**、**芽果（星芽短剧）**、**猫果（七猫短剧 `qm-params` 签名直连）**、**星果（星星短剧）** 四大绿色合规源（严格剔除一切成人/擦边站点），支持多线程健康体检、分类浏览、全网并发搜剧、选集列表与内置影院播放器**自动无缝连播下一集**；
-- **电视/盒子端接口导出**：并发实测 10 条短剧/漫剧专线仓库，支持一键复制或导出 **TVBox `.json`** 与 **Biecuile `.bcl`**。
-
-### 5. 双格式漫画图源多线程抓取、解压、净化与测速（`ComicSourceEngine`）
-- **自动多格式解压**：原生识别明文 JSON、异次元 `eNr...`（Base64 + Zlib）压缩串以及 `H4sI...`（Gzip）压缩包；
-- **绿色内容净化 + 多线程站点测速**：自动过滤 R18/不良规则，多线程并发验证漫画源站点连通性与响应延迟；
-- **双生态独立导出**：同时支持一键复制与导出 **异次元漫画图源 JSON** 与 **开源阅读 Legado（`bookSourceType=2`）漫画书源 JSON**。
+### 4. 彻底修复漫画源 `@js:` 动态多行请求头崩溃（`ComicSourceEngine` + `ProbeHttpClient`）
+- **根因修复**：针对开源阅读 Legado 图源 `header` 字段包含多行 `@js:\nJSON.stringify({'User-Agent': ...})` 脚本导致 OkHttp `Request.Builder.header()` 抛出 `IllegalArgumentException: Unexpected char 0x0a` 的问题，新增 `@js:`/JSON UA 智能提取器、底层 HTTP Header 全量 ASCII 净化器以及单订阅/单图源异常隔离；
+- **图源库扩容至 11 条 2026 高活订阅**：新增 `ornman/yiciyuan-tuyuan`（`yiciyuan_final.json` / `yiciyuan_clean.json`）与 `lin686/legado-comic-sources` 主仓及加速镜像，异次元与开源阅读双格式检出率大幅提升。
 
 ---
 
-## 二、全生态局域网订阅中心（`:9898` 九大直连端点）
+## 二、原有核心能力完整保留（V4.0 精华）
 
-开启「任务」页局域网共享后，同一路由器下电视/盒子/手机可直接订阅：
-- `/vod.json`：TVBox / 影视仓极速多仓配置
-- `/vod.bcl`：Biecuile（别催了）`.bcl` 导入包
-- `/localpack.zip`：TVBox 完整离线本地包 `.zip` 下载
-- `/live.m3u` & `/live.txt`：防试音优选高清直播源
-- `/duanju.json` & `/duanju.bcl`：短剧/漫剧专线配置
-- `/comic_yiciyuan.json` & `/comic_legado.json`：异次元 / 开源阅读漫画可用图源（支持 App 内「网络导入」直填 URL）
+- **完整版 TVBox 离线本地包构建器（`.zip`）**：自动解密 `**` 图片隐写 / `2423` AES / Base64 配置并下载本地化 `.jar` 爬虫插件；
+- **80+ 条 2026 主流影视单仓与多仓种子** + **Biecuile（别催了 `.bcl`）双格式导出**；
+- **直播源三层防试音假流拦截（`RedirectHoneypotTracker`）**，彻底消灭「左声道/右声道测试」防盗链假台。
 
 ---
 
@@ -54,18 +45,17 @@ YscHelperAndroid/
 ├── settings.gradle.kts
 ├── build.gradle.kts
 └── app/
-    ├── build.gradle.kts                  # Build 400 (4.0.0-native), Compose + Media3 + OkHttp + Room
+    ├── build.gradle.kts                  # Build 410 (4.1.0-native), Compose + Media3 + OkHttp + Room
     └── src/
         ├── main/java/com/ysc/helper/
-        │   ├── localpack/                # V4.0 TVBox 完整离线本地包(.zip)解密与Spider JAR打包引擎
-        │   ├── duanju/                   # V4.0 绿色漫剧/短剧四源直连播放与双格式导出引擎
-        │   ├── comic/                    # V4.0 异次元+开源阅读双格式漫画图源解压、净化与测速引擎
+        │   ├── duanju/                   # V4.1 9大绿色漫短剧引擎 + MacCMS网关转换 + 追剧收藏与历史仓库
+        │   ├── comic/                    # V4.1 @js:请求头净化 + 11源异次元/开源阅读双格式漫画引擎
+        │   ├── localpack/                # TVBox 完整离线本地包(.zip)解密与Spider JAR打包引擎
         │   ├── live/                     # 防试音假流三层拦截 + 64线程直播流测速引擎
         │   ├── engine/                   # 80+主流影视仓递归探测与四层物理隔离线程池
         │   ├── parser/                   # JSON5 / **图片隐写 / 2423 AES-128-CBC 解密器
-        │   ├── network/                  # 防SSRF连接池 + 九端点局域网订阅服务器
-        │   ├── security/                 # URL安全校验与IDN中文域名处理
-        │   ├── viewmodel/                # 响应式全局状态管理 (MainViewModel)
-        │   └── ui/                       # 任务 / 影视源 / 直播源 / 漫短剧 / 漫画源 / 历史 全原生界面
-        └── test/java/com/ysc/helper/     # 32 项单元与本地 HTTP 集成测试套件
+        │   ├── network/                  # Header净化防崩客户端 + 影视仓直连网关 + TVBox应用唤起器
+        │   ├── viewmodel/                # 响应式全局状态与后台下一集预热管理 (MainViewModel)
+        │   └── ui/                       # 竖屏追剧播放器 + 影视仓三合一向导 + 六大原生功能页
+        └── test/java/com/ysc/helper/     # 37 项单元与本地 HTTP/302 网关集成测试套件
 ```

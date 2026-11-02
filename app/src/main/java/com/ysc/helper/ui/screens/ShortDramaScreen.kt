@@ -30,10 +30,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,8 +53,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +74,7 @@ import com.ysc.helper.duanju.ShortDramaEngine
 import com.ysc.helper.model.DramaEpisode
 import com.ysc.helper.model.DramaHubState
 import com.ysc.helper.model.DramaItem
+import com.ysc.helper.model.DramaWatchRecord
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusBadRed
@@ -79,23 +90,33 @@ fun ShortDramaScreen(
     onKeywordChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onOpenDrama: (DramaItem) -> Unit,
+    onResumeDrama: (DramaItem) -> Unit,
+    onToggleFavorite: (DramaItem) -> Unit,
+    onClearHistory: () -> Unit,
     onCloseEpisodes: () -> Unit,
-    onPlayEpisode: (DramaItem, DramaEpisode) -> Unit,
+    onPlayEpisode: (DramaItem, DramaEpisode, Long) -> Unit,
+    onOpenTvBoxDirectGuide: () -> Unit,
     onCopyTvBoxJson: () -> Unit,
     onExportTvBoxFile: () -> Unit,
     onCopyBclJson: () -> Unit,
     onExportBclFile: () -> Unit
 ) {
     val okExportCount = state.exportRepos.count { it.available }
+    val favoriteIds = remember(state.favorites) {
+        state.favorites.mapTo(HashSet()) { it.id }
+    }
+    val watchRecordById = remember(state.watchHistory) {
+        state.watchHistory.associateBy { it.drama.id }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // 1. 直连源健康度 + TVBox/别催了短剧仓导出卡片
+        // 1. 直连源健康度 + 影视仓一键直连 + TVBox/别催了短剧仓导出卡片
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -109,12 +130,12 @@ fun ShortDramaScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "绿色漫剧 / 短剧双引擎（直连秒播 + 接口导出）",
+                            text = "全量绿色漫剧 / 短剧 9 引擎（竖屏连播 + 影视仓直连）",
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
                         )
                         Text(
-                            text = state.statusNote.ifBlank { "内置红果漫剧、芽果、猫果、星果直连源与短剧接口仓" },
+                            text = state.statusNote.ifBlank { "内置暴风/量子/360 AI漫剧、芽果/河果/猫果/非凡/星果全集秒播" },
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -143,7 +164,7 @@ fun ShortDramaScreen(
                 }
 
                 if (state.providers.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(7.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -171,7 +192,7 @@ fun ShortDramaScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 导出 TVBox .json 与 Biecuile .bcl 按钮排
+                // 影视仓直接使用 + 导出 TVBox .json 与 Biecuile .bcl 按钮排
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -179,15 +200,20 @@ fun ShortDramaScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "导出短剧仓($okExportCount):",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = PrimaryBlue
-                    )
+                    Button(
+                        onClick = onOpenTvBoxDirectGuide,
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.LiveTv, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("在影视仓直连看", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+
+                    VerticalDivider(modifier = Modifier.height(20.dp))
+
                     OutlinedButton(
                         onClick = onCopyTvBoxJson,
-                        enabled = okExportCount > 0,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(12.dp))
@@ -196,7 +222,6 @@ fun ShortDramaScreen(
                     }
                     Button(
                         onClick = onExportTvBoxFile,
-                        enabled = okExportCount > 0,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(12.dp))
@@ -234,7 +259,7 @@ fun ShortDramaScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(7.dp))
 
         // 2. 多源聚合搜索栏
         Row(
@@ -245,7 +270,7 @@ fun ShortDramaScreen(
             OutlinedTextField(
                 value = state.searchKeyword,
                 onValueChange = onKeywordChange,
-                placeholder = { Text("全网搜漫剧 / 短剧剧名...", fontSize = 12.sp) },
+                placeholder = { Text("9 源并发搜 AI漫剧 / 竖屏短剧 / 国漫...", fontSize = 12.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (state.searchKeyword.isNotEmpty()) {
@@ -275,7 +300,7 @@ fun ShortDramaScreen(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        // 3. 频道分类与直连源切换栏
+        // 3A. 频道分类 + 我的收藏 + 观看历史栏
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -284,26 +309,52 @@ fun ShortDramaScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             listOf(
-                ShortDramaEngine.CATEGORY_MANJU,
-                ShortDramaEngine.CATEGORY_HOT,
-                ShortDramaEngine.CATEGORY_AI,
-                ShortDramaEngine.CATEGORY_ALL
-            ).forEach { cat ->
+                ShortDramaEngine.CATEGORY_MANJU to "漫剧",
+                ShortDramaEngine.CATEGORY_AI to "AI漫剧",
+                ShortDramaEngine.CATEGORY_HOT to "热播短剧",
+                ShortDramaEngine.CATEGORY_DONGMAN to "国产动漫",
+                ShortDramaEngine.CATEGORY_ALL to "精选推荐",
+                ShortDramaEngine.CATEGORY_FAVORITES to "⭐收藏(${state.favorites.size})",
+                ShortDramaEngine.CATEGORY_HISTORY to "🕒历史(${state.watchHistory.size})"
+            ).forEach { (catKey, label) ->
                 FilterChip(
-                    selected = state.searchKeyword.isBlank() && state.selectedCategory == cat,
-                    onClick = { onSelectCategory(cat) },
-                    label = { Text(cat, fontSize = 11.sp) }
+                    selected = state.searchKeyword.isBlank() && state.selectedCategory == catKey,
+                    onClick = { onSelectCategory(catKey) },
+                    label = { Text(label, fontSize = 11.sp) }
                 )
             }
 
-            VerticalDivider(modifier = Modifier.height(20.dp))
+            if (state.selectedCategory == ShortDramaEngine.CATEGORY_HISTORY && state.watchHistory.isNotEmpty()) {
+                TextButton(
+                    onClick = onClearHistory,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("清空历史", fontSize = 11.sp)
+                }
+            }
+        }
 
+        // 3B. 9 大绿色引擎源筛选栏
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             listOf(
                 "all" to "聚合全源",
+                ShortDramaEngine.PROVIDER_BAOFENG to "暴风漫短剧",
+                ShortDramaEngine.PROVIDER_LIANGZI to "量子漫短剧",
                 ShortDramaEngine.PROVIDER_YAGUO to "芽果秒播",
+                ShortDramaEngine.PROVIDER_HEGUO to "河果720P",
                 ShortDramaEngine.PROVIDER_MAOGUO to "猫果秒播",
-                ShortDramaEngine.PROVIDER_HONGGUO to "红果漫剧",
-                ShortDramaEngine.PROVIDER_XINGGUO to "星果精选"
+                ShortDramaEngine.PROVIDER_FEIFAN to "非凡分集",
+                ShortDramaEngine.PROVIDER_ZY360 to "360爽文",
+                ShortDramaEngine.PROVIDER_XINGGUO to "星果精选",
+                ShortDramaEngine.PROVIDER_HONGGUO to "红果片单"
             ).forEach { (pid, label) ->
                 FilterChip(
                     selected = state.selectedProviderFilter == pid,
@@ -324,8 +375,13 @@ fun ShortDramaScreen(
                 if (state.loadingCatalog || state.probing) {
                     CircularProgressIndicator(modifier = Modifier.size(32.dp))
                 } else {
+                    val emptyHint = when (state.selectedCategory) {
+                        ShortDramaEngine.CATEGORY_FAVORITES -> "尚未收藏漫剧/短剧，点击任意剧集右侧 ⭐ 即可加入追剧收藏"
+                        ShortDramaEngine.CATEGORY_HISTORY -> "尚无观看记录，播放任意剧集将自动记录集数与进度"
+                        else -> "暂无匹配剧集，可切换分类/引擎源或输入关键词搜索"
+                    }
                     Text(
-                        text = "暂无匹配剧集，可切换分类或输入关键词搜索",
+                        text = emptyHint,
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
                     )
@@ -340,16 +396,32 @@ fun ShortDramaScreen(
                 items(items = state.dramas, key = { it.id }) { drama ->
                     DramaCardItem(
                         drama = drama,
-                        onClick = { onOpenDrama(drama) }
+                        isFavorite = drama.id in favoriteIds,
+                        watchRecord = watchRecordById[drama.id],
+                        onToggleFavorite = { onToggleFavorite(drama) },
+                        onResume = { onResumeDrama(drama) },
+                        onOpenEpisodes = { onOpenDrama(drama) }
                     )
                 }
             }
         }
     }
 
-    // 5. 分集选集与秒播浮窗
+    // 5. 分集选集与一键竖屏连播浮窗（支持 30 集分组、收藏与断点续播）
     val activeDrama = state.selectedDrama
     if (activeDrama != null) {
+        val isFav = activeDrama.id in favoriteIds
+        val watchRec = watchRecordById[activeDrama.id]
+        val groupSize = 30
+        val groupCount = ((state.episodes.size + groupSize - 1) / groupSize).coerceAtLeast(1)
+        var selectedGroup by remember(activeDrama.id, state.episodes.size) {
+            val initIdx = if (watchRec != null) {
+                val pos = state.episodes.indexOfFirst { it.index == watchRec.lastEpisodeIndex }.coerceAtLeast(0)
+                (pos / groupSize).coerceIn(0, groupCount - 1)
+            } else 0
+            mutableIntStateOf(initIdx)
+        }
+
         Dialog(onDismissRequest = onCloseEpisodes) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -357,7 +429,7 @@ fun ShortDramaScreen(
                 tonalElevation = 6.dp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 240.dp, max = 560.dp)
+                    .heightIn(min = 240.dp, max = 580.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
@@ -376,6 +448,13 @@ fun ShortDramaScreen(
                                 text = "${activeDrama.providerName} · ${activeDrama.remark}",
                                 fontSize = 11.sp,
                                 color = PrimaryBlue
+                            )
+                        }
+                        IconButton(onClick = { onToggleFavorite(activeDrama) }) {
+                            Icon(
+                                imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                contentDescription = "收藏",
+                                tint = if (isFav) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                             )
                         }
                         IconButton(onClick = onCloseEpisodes) {
@@ -415,25 +494,78 @@ fun ShortDramaScreen(
                             Text("暂未获取到分集列表", fontSize = 13.sp)
                         }
                     } else {
-                        Button(
-                            onClick = { onPlayEpisode(activeDrama, state.episodes.first()) },
-                            enabled = !state.resolvingPlay,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null)
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (state.resolvingPlay) {
-                                    "正在解析播放流..."
-                                } else {
-                                    "立即连播第1集（共 ${state.episodes.size} 集，支持自动连播）"
-                                },
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp
-                            )
+                        val resumeEp = watchRec?.let { rec ->
+                            state.episodes.firstOrNull { it.index == rec.lastEpisodeIndex }
                         }
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (resumeEp != null) {
+                                Button(
+                                    onClick = { onPlayEpisode(activeDrama, resumeEp, watchRec.lastPositionMs) },
+                                    enabled = !state.resolvingPlay,
+                                    colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color.White)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "续播${resumeEp.title}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = { onPlayEpisode(activeDrama, state.episodes.first(), 0L) },
+                                enabled = !state.resolvingPlay,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (state.resolvingPlay) {
+                                        "解析视频流中..."
+                                    } else if (resumeEp != null) {
+                                        "从第1集重播"
+                                    } else {
+                                        "竖屏连播全剧 (共${state.episodes.size}集)"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        if (groupCount > 1) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                for (g in 0 until groupCount) {
+                                    val sIdx = g * groupSize + 1
+                                    val eIdx = minOf((g + 1) * groupSize, state.episodes.size)
+                                    FilterChip(
+                                        selected = selectedGroup == g,
+                                        onClick = { selectedGroup = g },
+                                        label = { Text("$sIdx-$eIdx", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        val subStart = selectedGroup * groupSize
+                        val subEnd = minOf(subStart + groupSize, state.episodes.size)
+                        val visibleEps = state.episodes.subList(subStart, subEnd)
 
                         Column(
                             modifier = Modifier
@@ -446,14 +578,24 @@ fun ShortDramaScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                state.episodes.forEach { ep ->
+                                visibleEps.forEach { ep ->
+                                    val isLastWatched = watchRec?.lastEpisodeIndex == ep.index
                                     OutlinedButton(
-                                        onClick = { onPlayEpisode(activeDrama, ep) },
+                                        onClick = { onPlayEpisode(activeDrama, ep, 0L) },
                                         enabled = !state.resolvingPlay,
                                         shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isLastWatched) StatusOkGreen else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                        ),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
-                                        Text(ep.title, fontSize = 11.sp)
+                                        Text(
+                                            text = if (isLastWatched) "▶ ${ep.title}" else ep.title,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isLastWatched) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isLastWatched) StatusOkGreen else MaterialTheme.colorScheme.onSurface
+                                        )
                                     }
                                 }
                             }
@@ -468,18 +610,22 @@ fun ShortDramaScreen(
 @Composable
 private fun DramaCardItem(
     drama: DramaItem,
-    onClick: () -> Unit
+    isFavorite: Boolean,
+    watchRecord: DramaWatchRecord?,
+    onToggleFavorite: () -> Unit,
+    onResume: () -> Unit,
+    onOpenEpisodes: () -> Unit
 ) {
     val badgeColor = when (drama.providerId) {
-        ShortDramaEngine.PROVIDER_YAGUO -> StatusOkGreen
-        ShortDramaEngine.PROVIDER_MAOGUO -> PrimaryBlue
-        ShortDramaEngine.PROVIDER_HONGGUO -> AccentPurple
+        ShortDramaEngine.PROVIDER_BAOFENG, ShortDramaEngine.PROVIDER_LIANGZI -> AccentPurple
+        ShortDramaEngine.PROVIDER_YAGUO, ShortDramaEngine.PROVIDER_HEGUO -> StatusOkGreen
+        ShortDramaEngine.PROVIDER_MAOGUO, ShortDramaEngine.PROVIDER_FEIFAN -> PrimaryBlue
         else -> MaterialTheme.colorScheme.secondary
     }
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .clickable(onClick = onOpenEpisodes),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
@@ -516,11 +662,24 @@ private fun DramaCardItem(
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "${drama.category} · ${drama.remark}",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "${drama.category} · ${drama.remark}",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (watchRecord != null) {
+                        Text(
+                            text = "· 上次看至${watchRecord.lastEpisodeTitle}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StatusOkGreen
+                        )
+                    }
+                }
 
                 if (drama.intro.isNotBlank()) {
                     Spacer(modifier = Modifier.height(2.dp))
@@ -534,15 +693,38 @@ private fun DramaCardItem(
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(
+                onClick = onToggleFavorite,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = "收藏",
+                    tint = if (isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            if (watchRecord != null) {
+                Button(
+                    onClick = onResume,
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("续播", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+
             Button(
-                onClick = onClick,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                onClick = onOpenEpisodes,
+                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(8.dp)
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(modifier = Modifier.width(2.dp))
-                Text("选集播放", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("选集", fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
         }
     }

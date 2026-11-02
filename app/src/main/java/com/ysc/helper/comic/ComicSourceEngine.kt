@@ -47,7 +47,14 @@ class ComicSourceEngine(
 ) {
     companion object {
         private const val MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024
-        private const val MAX_COMIC_CANDIDATES = 220
+        private const val MAX_COMIC_CANDIDATES = 280
+        const val DEFAULT_MOBILE_CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+        private val JS_UA_EXTRACT_REGEX = Regex(
+            """['"]?User-Agent['"]?\s*:\s*['"]([^'"\r\n]{8,260})['"]""",
+            RegexOption.IGNORE_CASE
+        )
 
         private val ADULT_FILTER_KEYWORDS = listOf(
             "18禁", "r18", "x18", "禁漫", "绅士", "本子", "里番", "肉漫", "色漫", "污漫",
@@ -131,24 +138,32 @@ class ComicSourceEngine(
         }
 
         fun isAdultOrNsfwComicRule(obj: JsonObject): Boolean {
-            val name = obj.str("bookSourceName")
-            val group = obj.str("bookSourceGroup")
-            val url = obj.str("bookSourceUrl")
-            val comment = obj.str("bookSourceComment")
+            val name = obj.str("bookSourceName").ifBlank { obj.str("sourceName") }
+            val group = obj.str("bookSourceGroup").ifBlank { obj.str("sourceGroup") }
+            val url = obj.str("bookSourceUrl").ifBlank { obj.str("sourceUrl") }
+            val comment = obj.str("bookSourceComment").ifBlank { obj.str("sourceRemark") }
             val combined = "$name $group $url $comment".lowercase(Locale.ROOT)
             return ADULT_FILTER_KEYWORDS.any { kw -> combined.contains(kw) }
         }
 
         fun detectComicOrigin(obj: JsonObject): ComicSourceOrigin? {
-            val name = obj.str("bookSourceName")
-            val url = obj.str("bookSourceUrl")
+            val name = obj.str("bookSourceName").ifBlank { obj.str("sourceName") }
+            val url = obj.str("bookSourceUrl").ifBlank { obj.str("sourceUrl") }
             if (name.isBlank() || url.isBlank()) return null
 
-            // 异次元特征字段：ruleSearchUrl / ruleContentUrl / ruleChapterList / ruleIntroduce
+            // 异次元特征字段：ruleSearchUrl / ruleSearchResultList / ruleContentUrl / ruleChapterList / bookSingleThread / sourceGroup / bookSourceType="漫画"
+            val sourceTypeStr = obj.str("bookSourceType")
             val hasYiciyuanRules = obj.containsKey("ruleSearchUrl") ||
+                obj.containsKey("ruleSearchResultList") ||
                 obj.containsKey("ruleBookUrlPattern") ||
                 obj.containsKey("ruleContentUrl") ||
-                obj.containsKey("ruleFindUrl")
+                obj.containsKey("ruleChapterList") ||
+                obj.containsKey("ruleFindUrl") ||
+                obj.containsKey("ruleBookContent") ||
+                obj.containsKey("bookSingleThread") ||
+                obj.containsKey("sourceGroup") ||
+                obj.containsKey("sourceRemark") ||
+                sourceTypeStr == "漫画"
             if (hasYiciyuanRules) return ComicSourceOrigin.YICIYUAN
 
             // 开源阅读 Legado 漫画书源特征：bookSourceType == 2 或群组含漫画
@@ -158,6 +173,44 @@ class ComicSourceEngine(
                 return ComicSourceOrigin.LEGADO
             }
             return null
+        }
+
+        /**
+         * 从异次元 httpUserAgent 或开源阅读 Legado header（含多行 JSON / @js: / <js> 动态脚本）中安全提取纯 ASCII User-Agent：
+         * - 若包含 'User-Agent': "Mozilla/..."，精准提取字面量；
+         * - 若是纯脚本（@js: / <js> / {{...}} / JSON.stringify）且未携带字面量 UA，回退至标准移动端 Chrome UA；
+         * - 最终经 ProbeHttpClient.sanitizeHeaderValue 剥离全部换行符(0x0a/0x0d)与非 ASCII 字符。
+         */
+        fun extractCleanUserAgent(rawUaOrHeader: String): String {
+            val trimmed = rawUaOrHeader.trim()
+            if (trimmed.isEmpty()) return DEFAULT_MOBILE_CHROME_UA
+
+            // 优先匹配 JSON 或 @js: 脚本中声明的 User-Agent 字面量
+            JS_UA_EXTRACT_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { extracted ->
+                val clean = ProbeHttpClient.sanitizeHeaderValue(extracted)
+                if (clean.length >= 8 && !clean.contains("java.", ignoreCase = true)) {
+                    return clean
+                }
+            }
+
+            // 拦截脚本表达式或结构化 JSON，避免直接当成 User-Agent 发往 OkHttp
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("@js:") ||
+                lower.startsWith("<js>") ||
+                lower.startsWith("{") ||
+                lower.startsWith("[") ||
+                lower.contains("json.stringify") ||
+                lower.contains("function(") ||
+                lower.contains("java.") ||
+                lower.contains("{{") ||
+                trimmed.contains('\n') ||
+                trimmed.contains('\r')
+            ) {
+                return DEFAULT_MOBILE_CHROME_UA
+            }
+
+            val sanitized = ProbeHttpClient.sanitizeHeaderValue(trimmed)
+            return if (sanitized.length >= 6) sanitized else DEFAULT_MOBILE_CHROME_UA
         }
 
         fun extractProbeableHttpUrl(rawSourceUrl: String): String? {
@@ -322,56 +375,64 @@ class ComicSourceEngine(
                     async(threadPoolManager.scrapeDispatcher) {
                         currentCoroutineContext().ensureActive()
                         fetchSem.withPermit {
-                            val resp = httpClient.fetch(
-                                rawUrl = feedUrl,
-                                connectTimeoutMs = 4500L,
-                                readTimeoutMs = 6500L,
-                                httpsOnly = settings.httpsOnly
-                            )
-                            val curDone = doneFeeds.incrementAndGet()
-                            emit(ScanStage.SCRAPING, curDone, feedUrls.size, "解析订阅: $feedUrl")
-                            if (!resp.ok || resp.bodyBytes.isEmpty()) return@withPermit
-
-                            val objects = withContext(threadPoolManager.cpuParseDispatcher) {
-                                decodeComicPayloadToObjects(resp.bodyBytes)
-                            }
-                            for (obj in objects) {
-                                rawDiscoveredCounter.incrementAndGet()
-                                if (isAdultOrNsfwComicRule(obj)) {
-                                    filteredAdultCounter.incrementAndGet()
-                                    continue
-                                }
-                                val origin = detectComicOrigin(obj) ?: continue
-                                val rawUrl = (obj["bookSourceUrl"] as? JsonPrimitive)?.content?.trim().orEmpty()
-                                val probeUrl = extractProbeableHttpUrl(rawUrl) ?: continue
-                                val v = UrlSecurityValidator.validateAndPrepareUrl(probeUrl, settings.httpsOnly)
-                                if (v !is UrlSecurityValidator.ValidationResult.Valid) continue
-
-                                val dedupKey = "${origin.name}|${v.normalizedKey}"
-                                if (candidatesByKey.size >= MAX_COMIC_CANDIDATES && !candidatesByKey.containsKey(dedupKey)) {
-                                    continue
-                                }
-                                val name = (obj["bookSourceName"] as? JsonPrimitive)?.content?.trim().orEmpty()
-                                val group = (obj["bookSourceGroup"] as? JsonPrimitive)?.content?.trim().orEmpty()
-                                    .ifBlank { origin.label }
-                                val ua = ((obj["httpUserAgent"] as? JsonPrimitive)?.content
-                                    ?: (obj["header"] as? JsonPrimitive)?.content).orEmpty().trim()
-                                val searchSummary = ((obj["ruleSearchUrl"] as? JsonPrimitive)?.content
-                                    ?: (obj["searchUrl"] as? JsonPrimitive)?.content).orEmpty().trim().take(80)
-
-                                candidatesByKey.putIfAbsent(
-                                    dedupKey,
-                                    CandidateRule(
-                                        name = name,
-                                        group = group,
-                                        probeUrl = probeUrl,
-                                        normalizedKey = v.normalizedKey,
-                                        origin = origin,
-                                        userAgent = ua,
-                                        searchRuleSummary = searchSummary,
-                                        rawJsonText = relaxedJson.encodeToString(JsonObject.serializer(), obj)
-                                    )
+                            try {
+                                val resp = httpClient.fetch(
+                                    rawUrl = feedUrl,
+                                    connectTimeoutMs = 4500L,
+                                    readTimeoutMs = 6500L,
+                                    httpsOnly = settings.httpsOnly
                                 )
+                                val curDone = doneFeeds.incrementAndGet()
+                                emit(ScanStage.SCRAPING, curDone, feedUrls.size, "解析订阅: $feedUrl")
+                                if (!resp.ok || resp.bodyBytes.isEmpty()) return@withPermit
+
+                                val objects = withContext(threadPoolManager.cpuParseDispatcher) {
+                                    decodeComicPayloadToObjects(resp.bodyBytes)
+                                }
+                                for (obj in objects) {
+                                    rawDiscoveredCounter.incrementAndGet()
+                                    if (isAdultOrNsfwComicRule(obj)) {
+                                        filteredAdultCounter.incrementAndGet()
+                                        continue
+                                    }
+                                    val origin = detectComicOrigin(obj) ?: continue
+                                    val rawUrl = obj.str("bookSourceUrl").ifBlank { obj.str("sourceUrl") }
+                                    val probeUrl = extractProbeableHttpUrl(rawUrl) ?: continue
+                                    val v = UrlSecurityValidator.validateAndPrepareUrl(probeUrl, settings.httpsOnly)
+                                    if (v !is UrlSecurityValidator.ValidationResult.Valid) continue
+
+                                    val dedupKey = "${origin.name}|${v.normalizedKey}"
+                                    if (candidatesByKey.size >= MAX_COMIC_CANDIDATES && !candidatesByKey.containsKey(dedupKey)) {
+                                        continue
+                                    }
+                                    val name = obj.str("bookSourceName").ifBlank { obj.str("sourceName") }
+                                    val group = obj.str("bookSourceGroup").ifBlank { obj.str("sourceGroup") }
+                                        .ifBlank { origin.label }
+                                    val rawUaField = ((obj["httpUserAgent"] as? JsonPrimitive)?.content
+                                        ?: (obj["header"] as? JsonPrimitive)?.content).orEmpty()
+                                    val cleanUa = extractCleanUserAgent(rawUaField)
+                                    val searchSummary = ((obj["ruleSearchUrl"] as? JsonPrimitive)?.content
+                                        ?: (obj["searchUrl"] as? JsonPrimitive)?.content).orEmpty().trim().take(80)
+
+                                    candidatesByKey.putIfAbsent(
+                                        dedupKey,
+                                        CandidateRule(
+                                            name = name,
+                                            group = group,
+                                            probeUrl = probeUrl,
+                                            normalizedKey = v.normalizedKey,
+                                            origin = origin,
+                                            userAgent = cleanUa,
+                                            searchRuleSummary = searchSummary,
+                                            rawJsonText = relaxedJson.encodeToString(JsonObject.serializer(), obj)
+                                        )
+                                    )
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // 单条订阅源异常隔离，绝不中断其余订阅拉取
+                                doneFeeds.incrementAndGet()
                             }
                         }
                     }
@@ -454,22 +515,35 @@ class ComicSourceEngine(
         cand: CandidateRule,
         httpsOnly: Boolean
     ): ComicSourceItem {
-        val headers = if (cand.userAgent.isNotBlank() && !cand.userAgent.startsWith("{")) {
-            mapOf("User-Agent" to cand.userAgent)
-        } else {
-            mapOf(
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        val cleanUa = extractCleanUserAgent(cand.userAgent)
+
+        val resp = try {
+            httpClient.probeStreamPrefix(
+                rawUrl = cand.probeUrl,
+                maxBytes = 16 * 1024,
+                connectTimeoutMs = 3000L,
+                readTimeoutMs = 3500L,
+                httpsOnly = httpsOnly,
+                customUserAgent = cleanUa
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return ComicSourceItem(
+                id = "comic-${idSeq.getAndIncrement()}",
+                name = cand.name,
+                group = cand.group,
+                url = cand.probeUrl,
+                normalizedUrl = cand.normalizedKey,
+                origin = cand.origin,
+                available = false,
+                latencyMs = 0L,
+                httpUserAgent = cleanUa,
+                searchUrlRule = cand.searchRuleSummary,
+                rawJsonText = cand.rawJsonText,
+                errorNote = (t.message ?: t.javaClass.simpleName).take(40)
             )
         }
-
-        val resp = httpClient.probeStreamPrefix(
-            rawUrl = cand.probeUrl,
-            maxBytes = 16 * 1024,
-            connectTimeoutMs = 3000L,
-            readTimeoutMs = 3500L,
-            httpsOnly = httpsOnly,
-            customUserAgent = headers["User-Agent"].orEmpty()
-        )
 
         if (!resp.ok || resp.prefixBytes.isEmpty()) {
             return ComicSourceItem(

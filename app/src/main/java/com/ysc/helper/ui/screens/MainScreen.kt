@@ -2,8 +2,12 @@ package com.ysc.helper.ui.screens
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.History
@@ -11,7 +15,9 @@ import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -27,12 +33,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ysc.helper.model.ComicSourceOrigin
 import com.ysc.helper.ui.components.LivePlayerDialog
+import com.ysc.helper.ui.components.ShortDramaPlayerOverlay
+import com.ysc.helper.ui.components.TvBoxDirectGuideDialog
+import com.ysc.helper.ui.theme.StatusOkGreen
 import com.ysc.helper.viewmodel.AppTab
 import com.ysc.helper.viewmodel.MainViewModel
 
@@ -46,6 +58,7 @@ fun MainScreen(
     onRequestCreateM3uDocument: () -> Unit,
     onRequestCreateDramaJsonDocument: () -> Unit,
     onRequestCreateDramaBclDocument: () -> Unit,
+    onRequestCreateDirectSingleJsonDocument: () -> Unit,
     onRequestCreateYiciyuanComicDocument: () -> Unit,
     onRequestCreateLegadoComicDocument: () -> Unit,
     onCopyToClipboard: (label: String, text: String) -> Unit
@@ -82,7 +95,17 @@ fun MainScreen(
     val comicOnlyAvailable by viewModel.comicOnlyAvailable.collectAsState()
 
     val dramaHubState by viewModel.dramaHubState.collectAsState()
+    val dramaPlayerSession by viewModel.dramaPlayerSession.collectAsState()
     val historyList by viewModel.historyList.collectAsState()
+
+    var showTvBoxDirectGuide by remember { mutableStateOf(false) }
+    val openTvBoxDirectGuide = {
+        val state = viewModel.ensureDirectServerRunning()
+        if (state != null && state.loopbackAllInOneMultiUrl.isNotBlank()) {
+            onCopyToClipboard("ysc_direct_duo", state.loopbackAllInOneMultiUrl)
+        }
+        showTvBoxDirectGuide = true
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -99,18 +122,30 @@ fun MainScreen(
                     title = {
                         Column {
                             Text(
-                                text = "影视仓接口助手 V4.0",
+                                text = "影视仓接口助手 V4.1",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 18.sp
                             )
                             Text(
-                                text = "全能原生版 · 离线本地包ZIP · 防试音直播 · 漫短剧直播 · 双格式漫画",
-                                fontSize = 11.sp,
+                                text = "影视仓一键直连 · 9引擎漫短剧竖屏连播 · 防试音直播 · 双格式漫画",
+                                fontSize = 10.5.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                             )
                         }
                     },
                     actions = {
+                        FilledTonalButton(
+                            onClick = openTvBoxDirectGuide,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = StatusOkGreen.copy(alpha = 0.16f),
+                                contentColor = StatusOkGreen
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Default.LiveTv, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("影视仓直连", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                         IconButton(onClick = { viewModel.selectTab(AppTab.HISTORY) }) {
                             Icon(
                                 imageVector = Icons.Default.History,
@@ -187,6 +222,7 @@ fun MainScreen(
                         onAddCustomSeed = viewModel::addCustomSeedLine,
                         onRemoveCustomSeed = viewModel::removeCustomSeedLine,
                         onToggleLanShare = viewModel::toggleLanShareServer,
+                        onOpenTvBoxDirectGuide = openTvBoxDirectGuide,
                         onCopyUrl = { url -> onCopyToClipboard("ysc_lan_url", url) }
                     )
 
@@ -271,8 +307,12 @@ fun MainScreen(
                         onKeywordChange = viewModel::updateDramaKeyword,
                         onSubmitSearch = viewModel::submitDramaSearch,
                         onOpenDrama = viewModel::openDramaEpisodes,
+                        onResumeDrama = viewModel::resumeDramaFromRecord,
+                        onToggleFavorite = viewModel::toggleDramaFavorite,
+                        onClearHistory = viewModel::clearDramaWatchHistory,
                         onCloseEpisodes = viewModel::closeDramaEpisodes,
                         onPlayEpisode = viewModel::playDramaEpisode,
+                        onOpenTvBoxDirectGuide = openTvBoxDirectGuide,
                         onCopyTvBoxJson = {
                             viewModel.getExportDramaJsonOrNull()?.let { txt ->
                                 onCopyToClipboard("ysc_duanju_json", txt)
@@ -325,7 +365,26 @@ fun MainScreen(
             }
         }
 
-        // V4.0 影院级全窗口原生直播/漫短剧连播引擎（顶层全屏挂载：支持无重建真全屏沉浸、OSD手势调光调音、自定义UA/Referer与分集自动连播）
+        // V4.1 「在影视仓 / TVBox 直接使用」三合一引导弹窗
+        if (showTvBoxDirectGuide) {
+            TvBoxDirectGuideDialog(
+                lanShareState = lanShareState,
+                onCopyUrl = { url -> onCopyToClipboard("ysc_direct_url", url) },
+                onExportStandaloneDirectJson = {
+                    showTvBoxDirectGuide = false
+                    onRequestCreateDirectSingleJsonDocument()
+                },
+                onExportFullLocalPackZip = if (statistics.exportableUniqueCount > 0) {
+                    {
+                        showTvBoxDirectGuide = false
+                        onRequestCreateLocalPackZip()
+                    }
+                } else null,
+                onDismiss = { showTvBoxDirectGuide = false }
+            )
+        }
+
+        // V4.0 影院级原生直播流播放器（直播源 Tab 专用）
         playingLiveItem?.let { currentPlay ->
             val backups = remember(currentPlay, liveSnapshot) {
                 viewModel.getSameChannelBackups(currentPlay)
@@ -343,6 +402,23 @@ fun MainScreen(
                 },
                 onCopyUrl = { url -> onCopyToClipboard("ysc_stream_url", url) },
                 onDismiss = viewModel::closeLivePlayer
+            )
+        }
+
+        // V4.1 专版竖屏/横屏漫短剧连续追剧播放器（单部剧自动连播下一集 + 选集抽屉 + 追剧收藏 + 断点记忆）
+        dramaPlayerSession?.let { session ->
+            val isDramaFav = remember(dramaHubState.favorites, session.drama.id) {
+                dramaHubState.favorites.any { it.id == session.drama.id }
+            }
+            ShortDramaPlayerOverlay(
+                session = session,
+                isFavorite = isDramaFav,
+                onToggleFavorite = { viewModel.toggleDramaFavorite(session.drama) },
+                onSelectEpisode = viewModel::switchDramaPlayerEpisode,
+                onSaveProgress = { epIdx, epTitle, posMs ->
+                    viewModel.saveDramaWatchProgress(session.drama, epIdx, epTitle, posMs)
+                },
+                onDismiss = viewModel::closeDramaPlayer
             )
         }
     }

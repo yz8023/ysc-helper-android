@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WifiTethering
@@ -79,6 +80,7 @@ fun TaskScreen(
     onAddCustomSeed: (name: String, url: String, probeNow: Boolean) -> Unit,
     onRemoveCustomSeed: (url: String) -> Unit,
     onToggleLanShare: () -> Unit,
+    onOpenTvBoxDirectGuide: () -> Unit,
     onCopyUrl: (String) -> Unit
 ) {
     var customName by rememberSaveable { mutableStateOf("") }
@@ -324,7 +326,7 @@ fun TaskScreen(
             }
         }
 
-        // 4.5 V3.1 新增：局域网一键推送电视 / 盒子订阅服务（免 U 盘隔空同步）
+        // 4.5 V4.1 升级：本机直连「影视仓」+ 局域网一键推送电视 / 盒子网关服务
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
@@ -346,15 +348,15 @@ fun TaskScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Column {
                             Text(
-                                text = "局域网一键推送电视 / 盒子",
+                                text = "影视仓本机直连 & 电视隔空网关",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
                                 text = if (lanShareState.running) {
-                                    "服务运行中 · 电视已拉取 ${lanShareState.requestCount} 次"
+                                    "网关运行中 · 已响应影视仓拉取 ${lanShareState.requestCount} 次"
                                 } else {
-                                    "开启后同一 Wi-Fi 下电视影视仓直接填短链接免 U 盘订阅"
+                                    "支持同手机无Wi-Fi直连 (127.0.0.1) 与同局域网电视免U盘直填"
                                 },
                                 fontSize = 11.sp,
                                 color = if (lanShareState.running) StatusOkGreen else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
@@ -367,19 +369,39 @@ fun TaskScreen(
                     )
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onOpenTvBoxDirectGuide,
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(Icons.Default.LiveTv, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("一键在「影视仓 / TVBox」直接使用（三合一向导）", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+
                 if (lanShareState.running) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    listOf(
-                        "影视多仓订阅" to lanShareState.vodUrl,
-                        "Biecuile(.bcl)" to lanShareState.vodBclUrl,
-                        "离线本地包ZIP" to lanShareState.localPackZipUrl,
-                        "优选直播 M3U" to lanShareState.liveM3uUrl,
-                        "优选直播 TXT" to lanShareState.liveTxtUrl,
-                        "漫剧/短剧多仓" to lanShareState.duanjuJsonUrl,
-                        "漫剧/短剧BCL" to lanShareState.duanjuBclUrl,
-                        "异次元漫画源" to lanShareState.comicYiciyuanUrl,
-                        "开源阅读漫画" to lanShareState.comicLegadoUrl
-                    ).forEach { (label, url) ->
+                    val linkItems = buildList {
+                        add("本机总多仓(推荐)" to lanShareState.loopbackAllInOneMultiUrl)
+                        add("本机漫短剧单仓" to lanShareState.loopbackDirectSingleUrl)
+                        if (lanShareState.lanAllInOneMultiUrl.isNotBlank()) {
+                            add("电视总多仓(Wi-Fi)" to lanShareState.lanAllInOneMultiUrl)
+                        }
+                        if (lanShareState.vodUrl.isNotBlank()) {
+                            add("影视多仓订阅" to lanShareState.vodUrl)
+                            add("Biecuile(.bcl)" to lanShareState.vodBclUrl)
+                            add("离线本地包ZIP" to lanShareState.localPackZipUrl)
+                            add("优选直播 M3U" to lanShareState.liveM3uUrl)
+                            add("优选直播 TXT" to lanShareState.liveTxtUrl)
+                            add("漫剧/短剧多仓" to lanShareState.duanjuJsonUrl)
+                            add("漫剧/短剧BCL" to lanShareState.duanjuBclUrl)
+                            add("异次元漫画源" to lanShareState.comicYiciyuanUrl)
+                            add("开源阅读漫画" to lanShareState.comicLegadoUrl)
+                        }
+                    }
+                    linkItems.forEach { (label, url) ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

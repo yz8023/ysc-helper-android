@@ -24,6 +24,46 @@ class ProbeHttpClient(
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
         private const val BUFFER_SIZE = 8 * 1024
         private const val TVBOX_USER_AGENT = "okhttp/3.15"
+
+        /**
+         * 严格清洗 HTTP Header 名称（仅保留 RFC 7230 可见 ASCII Token 字符 0x21..0x7E 且排除冒号），
+         * 防止第三方书源/图源携带非法字符导致 OkHttp 抛出 IllegalArgumentException。
+         */
+        fun sanitizeHeaderName(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw.trim()) {
+                if (ch.code in 0x21..0x7E && ch != ':') {
+                    sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+
+        /**
+         * 严格清洗 HTTP Header 值（剥离 \r / \n 控制字符与非 ASCII 字符，将换行与制表符折叠为空格），
+         * 彻底根治 @js: 多行脚本或中文备注塞入 User-Agent 触发的 `Unexpected char 0x0a` 崩溃。
+         */
+        fun sanitizeHeaderValue(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val sb = StringBuilder(raw.length)
+            var lastWasSpace = false
+            for (ch in raw) {
+                when {
+                    ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' -> {
+                        if (!lastWasSpace && sb.isNotEmpty()) {
+                            sb.append(' ')
+                            lastWasSpace = true
+                        }
+                    }
+                    ch.code in 0x21..0x7E -> {
+                        sb.append(ch)
+                        lastWasSpace = false
+                    }
+                }
+            }
+            return sb.toString().trim().take(512)
+        }
     }
 
     data class HttpFetchOutcome(
@@ -119,7 +159,11 @@ class ProbeHttpClient(
             .header("Accept", "application/json, text/plain, */*")
 
         for ((k, v) in headers) {
-            if (k.isNotBlank()) reqBuilder.header(k, v)
+            val safeName = sanitizeHeaderName(k)
+            val safeVal = sanitizeHeaderValue(v)
+            if (safeName.isNotBlank() && safeVal.isNotBlank()) {
+                reqBuilder.header(safeName, safeVal)
+            }
         }
 
         if (method.equals("POST", ignoreCase = true)) {
@@ -129,7 +173,11 @@ class ProbeHttpClient(
         } else {
             reqBuilder.get()
         }
-        val request = reqBuilder.build()
+        val request = try {
+            reqBuilder.build()
+        } catch (e: Exception) {
+            return HttpFetchOutcome(ok = false, error = "请求构建异常: ${e.message ?: e.javaClass.simpleName}")
+        }
 
         val startNs = System.nanoTime()
 
@@ -295,14 +343,19 @@ class ProbeHttpClient(
             .callTimeout(connectTimeoutMs + readTimeoutMs + 800L, TimeUnit.MILLISECONDS)
             .build()
 
+        val safeUa = sanitizeHeaderValue(customUserAgent).ifBlank { TVBOX_USER_AGENT }
         val reqBuilder = Request.Builder()
             .url(valid.asciiUrl)
-            .header("User-Agent", customUserAgent.ifBlank { TVBOX_USER_AGENT })
+            .header("User-Agent", safeUa)
             .header("Accept", "*/*")
         if (useRangeHeader && maxBytes > 0) {
             reqBuilder.header("Range", "bytes=0-${maxBytes - 1}")
         }
-        val request = reqBuilder.get().build()
+        val request = try {
+            reqBuilder.get().build()
+        } catch (e: Exception) {
+            return StreamPrefixOutcome(ok = false, error = "流请求构建异常: ${e.message ?: e.javaClass.simpleName}")
+        }
 
         val startNs = System.nanoTime()
 

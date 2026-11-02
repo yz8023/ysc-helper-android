@@ -9,6 +9,7 @@ import com.ysc.helper.model.DramaItem
 import com.ysc.helper.model.DramaProviderHealth
 import com.ysc.helper.network.ProbeHttpClient
 import com.ysc.helper.parser.TvBoxPayloadParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -34,6 +35,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -42,35 +44,50 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * V4.0 绿色短剧 / 漫剧双模引擎：
+ * V4.1 全量绿色漫剧 / 短剧多引擎聚合与影视仓 MacCMS 实时网关：
  *
- * 模式 A（App 内多线程聚合搜看 & ExoPlayer 直连秒播）：
- *   - 芽果 (星芽短剧)：自动匿名设备令牌 + 热播榜/漫改分类/搜索 + 直链 MP4 剧集连播
- *   - 猫果 (七猫短剧)：原生 qm-params 置换 Base64 + MD5 签名 + 热播/搜索 + CDN 直链剧集连播
- *   - 红果 (红果漫剧 / 真人剧 / AI漫剧)：官方漫剧专栏解析 + 搜索 + ttEncrypt 协议流解析 + 跨源同名智能兜底
- *   - 星果 (星星短剧)：精品短剧目录 + 搜索 + 分集直链播放
- *   （严格遵循绿色合规要求，剔除全部成人/擦边站点）
- *
- * 模式 B（影视仓 TVBox .json 与 别催了 .bcl 短剧/漫剧专线测速导出）：
- *   - 多线程并发实测内置短剧/漫剧接口仓，一键复制或导出 .json / .bcl 或局域网直连订阅。
+ * 严格遵循绿色合规准则（已审计 Xanerix/guoapp 等仓库并剔除全部成人/擦边站点，仅白名单接入纯净漫剧/短剧分类）：
+ * 1. 暴风漫短剧 (bfzyapi.com)：AI漫剧(1.6万+部) / 短剧大全 / 反转爽文 / 国产动漫，HLS 直连秒播
+ * 2. 量子漫短剧 (cj.lziapi.com)：AI漫剧(1.4万+部) / 精品短剧 / 国产动漫，lzm3u8 直连秒播
+ * 3. 芽果短剧 (app.whjzjx.cn)：星芽/红果同源热播短剧，匿名令牌直出无水印 MP4 全集连播
+ * 4. 河果剧场 (www.kuaikaw.cn)：河马剧场热播短剧，__NEXT_DATA__ 解析 720P MP4 全集连播
+ * 5. 猫果短剧 (api-store.qmplaylet.com)：七猫精品短剧，原生签名直出 CDN MP4 全集连播
+ * 6. 非凡短剧 (cj.ffzyapi.com)：60~100集独立拆分精品短剧(1.9万+部) + 国产动漫，ffm3u8 直连秒播
+ * 7. 360爽文漫剧 (360zy.com)：爽文短剧/AI漫剧(2.6万+部) + 国产动漫，HLS 直连秒播
+ * 8. 星果短剧 (read.api.duodutek.com)：多读精选短剧，免登录 MP4 分集直连
+ * 9. 红果漫剧片单 (hongguoduanju.com)：官方漫剧/AI漫剧/真人剧实时片单 + 全网 8 源同名无缝跨源秒播
  */
 class ShortDramaEngine(
     private val threadPoolManager: ThreadPoolManager,
     private val httpClient: ProbeHttpClient
 ) {
     companion object {
+        const val PROVIDER_BAOFENG = "baofeng"
+        const val PROVIDER_LIANGZI = "liangzi"
         const val PROVIDER_YAGUO = "yaguo"
+        const val PROVIDER_HEGUO = "heguo"
         const val PROVIDER_MAOGUO = "maoguo"
-        const val PROVIDER_HONGGUO = "hongguo"
+        const val PROVIDER_FEIFAN = "feifan"
+        const val PROVIDER_ZY360 = "zy360"
         const val PROVIDER_XINGGUO = "xingguo"
+        const val PROVIDER_HONGGUO = "hongguo"
 
         const val CATEGORY_MANJU = "漫剧"
-        const val CATEGORY_HOT = "热播短剧"
         const val CATEGORY_AI = "AI漫剧"
+        const val CATEGORY_HOT = "热播短剧"
         const val CATEGORY_ALL = "精选推荐"
+        const val CATEGORY_DONGMAN = "国产动漫"
+        const val CATEGORY_FAVORITES = "⭐收藏"
+        const val CATEGORY_HISTORY = "🕒历史"
+
+        private const val BAOFENG_CMS_URL = "https://bfzyapi.com/api.php/provide/vod/"
+        private const val LIANGZI_CMS_URL = "https://cj.lziapi.com/api.php/provide/vod/"
+        private const val FEIFAN_CMS_URL = "https://cj.ffzyapi.com/api.php/provide/vod/"
+        private const val ZY360_CMS_URL = "https://360zy.com/api.php/provide/vod/"
 
         private const val YAGUO_LOGIN_URL = "https://u.shytkjgs.com/user/v1/account/login"
         private const val YAGUO_BASE_URL = "https://app.whjzjx.cn"
+        private const val HEGUO_BASE_URL = "https://www.kuaikaw.cn"
         private const val MAOGUO_BASE_URL = "https://api-store.qmplaylet.com"
         private const val MAOGUO_READ_URL = "https://api-read.qmplaylet.com"
         private const val MAOGUO_KEY = "d3dGiJc651gSQ8w1"
@@ -80,6 +97,16 @@ class ShortDramaEngine(
         private const val XINGGUO_RESOURCE_ID = "ec92877029674712961270843d413792"
 
         private const val HONGGUO_LAZY_PREFIX = "hongguo://"
+        private const val HEGUO_LAZY_PREFIX = "heguo://"
+
+        private const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+        /** MacCMS 各站点严格绿色分类 ID 白名单（彻底阻断任何非漫剧/短剧/动漫杂项分类） */
+        private val BAOFENG_GREEN_TYPES = setOf(40, 41, 58, 62, 68)
+        private val LIANGZI_GREEN_TYPES = setOf(29, 30, 46, 52)
+        private val FEIFAN_GREEN_TYPES = setOf(29, 30, 36)
+        private val ZY360_GREEN_TYPES = setOf(38, 40, 46)
 
         private val MAOGUO_CHAR_MAP: Map<Char, Char> = mapOf(
             '+' to 'P', '/' to 'X', '0' to 'M', '1' to 'U', '2' to 'l', '3' to 'E', '4' to 'r', '5' to 'Y', '6' to 'W', '7' to 'b', '8' to 'd', '9' to 'J',
@@ -91,7 +118,17 @@ class ShortDramaEngine(
         )
 
         private val BLOCKED_KEYWORDS = listOf(
-            "18禁", "伦理", "情色", "成人", "福利姬", "无码", "有码", "里番", "麻豆", "皇家华人"
+            "18禁", "伦理", "情色", "成人", "福利姬", "无码", "有码", "里番", "麻豆",
+            "皇家华人", "擦边", "肉蒲团", "少年阿宾", "金瓶梅", "蜜桃传媒", "果冻传媒"
+        )
+
+        private val NEXT_DATA_REGEX = Regex(
+            """<script[^>]*id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        private val DIRECT_MEDIA_URL_REGEX = Regex(
+            """https?://[^\s"'<>\\]+?\.(?:mp4|m3u8)[^\s"'<>\\]*""",
+            RegexOption.IGNORE_CASE
         )
 
         /**
@@ -189,10 +226,57 @@ class ShortDramaEngine(
             )
         }
 
-        private fun isGreenItem(title: String, category: String): Boolean {
+        fun isGreenItem(title: String, category: String): Boolean {
             if (title.isBlank()) return false
             val low = "$title $category".lowercase(Locale.ROOT)
             return BLOCKED_KEYWORDS.none { low.contains(it) }
+        }
+
+        /**
+         * 从 MacCMS 多播放源组（vod_play_from / vod_play_url 以 $$$ 分隔）中优先挑选直链 .m3u8 / .mp4 分集组
+         */
+        fun parseMacCmsEpisodes(vodPlayFrom: String, vodPlayUrl: String): List<DramaEpisode> {
+            if (vodPlayUrl.isBlank()) return emptyList()
+            val groups = vodPlayUrl.split("$$$").filter { it.isNotBlank() }
+            if (groups.isEmpty()) return emptyList()
+            val fromNames = vodPlayFrom.split("$$$")
+
+            // 优先选择名称含 m3u8 或链接含 .m3u8/.mp4 的分组（跳过网页 share 中转页）
+            val chosenGroup = groups.withIndex().maxByOrNull { (i, grp) ->
+                val fname = fromNames.getOrNull(i).orEmpty().lowercase(Locale.ROOT)
+                val lowGrp = grp.lowercase(Locale.ROOT)
+                var score = 0
+                if (fname.contains("m3u8")) score += 50
+                if (lowGrp.contains(".m3u8") || lowGrp.contains(".mp4")) score += 100
+                score
+            }?.value ?: groups.first()
+
+            val rawItems = chosenGroup.split('#').map { it.trim() }.filter { it.isNotEmpty() }
+            val out = ArrayList<DramaEpisode>(rawItems.size)
+            for ((idx, entry) in rawItems.withIndex()) {
+                val epTitle: String
+                val epUrl: String
+                if (entry.contains('$')) {
+                    epTitle = entry.substringBefore('$').trim()
+                    epUrl = entry.substringAfter('$').trim()
+                } else {
+                    epTitle = "第${idx + 1}集"
+                    epUrl = entry
+                }
+                if (!epUrl.startsWith("http://", ignoreCase = true) &&
+                    !epUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    continue
+                }
+                out.add(
+                    DramaEpisode(
+                        index = idx + 1,
+                        title = epTitle.ifBlank { "第${idx + 1}集" },
+                        playTokenOrUrl = epUrl
+                    )
+                )
+            }
+            return out
         }
     }
 
@@ -204,14 +288,28 @@ class ShortDramaEngine(
     private var cachedHongguoDeviceId: String = ""
     private var cachedHongguoInstallId: String = ""
 
+    /** 缓存各源最近拉取到的剧集与 MacCMS 分集，加速分集打开与影视仓本机网关响应 */
+    private val dramaMetaCache = ConcurrentHashMap<String, DramaItem>()
+    private val episodeListCache = ConcurrentHashMap<String, List<DramaEpisode>>()
+
+    private fun cacheDramas(items: List<DramaItem>): List<DramaItem> {
+        for (d in items) {
+            dramaMetaCache[d.id] = d
+            if (dramaMetaCache.size > 1500) {
+                dramaMetaCache.keys.firstOrNull()?.let { dramaMetaCache.remove(it) }
+            }
+        }
+        return items
+    }
+
     /**
-     * 多线程并发体检全部 4 大内置绿色漫剧/短剧直连源 + 10 条 TVBox/别催了 短剧导出仓
+     * 多线程并发体检全部内置绿色漫剧/短剧直连源 + 10 条 TVBox/别催了 短剧导出仓
      */
     suspend fun probeProvidersAndExportRepos(
         httpsOnly: Boolean = false
     ): Pair<List<DramaProviderHealth>, List<DramaExportRepoItem>> = coroutineScope {
         val providersDeferred = async(threadPoolManager.probeIoDispatcher) {
-            probeBuiltinProviders()
+            probeBuiltinProviders(httpsOnly)
         }
         val reposDeferred = async(threadPoolManager.probeIoDispatcher) {
             probeExportRepos(httpsOnly)
@@ -219,22 +317,34 @@ class ShortDramaEngine(
         providersDeferred.await() to reposDeferred.await()
     }
 
-    suspend fun probeBuiltinProviders(): List<DramaProviderHealth> = coroutineScope {
-        val defs = listOf(
-            Triple(PROVIDER_HONGGUO, "红果漫剧/短剧", "官方漫剧·真人剧·AI剧"),
-            Triple(PROVIDER_YAGUO, "芽果(星芽短剧)", "全网热播·MP4直连秒播"),
-            Triple(PROVIDER_MAOGUO, "猫果(七猫短剧)", "精品剧场·CDN直连秒播"),
-            Triple(PROVIDER_XINGGUO, "星果(星星短剧)", "精选短剧·免登直连")
-        )
+    suspend fun probeBuiltinProviders(httpsOnly: Boolean = false): List<DramaProviderHealth> = coroutineScope {
+        val defs = buildList {
+            add(Triple(PROVIDER_BAOFENG, "暴风漫短剧", "1.6万AI漫剧·短剧·HLS秒播"))
+            add(Triple(PROVIDER_LIANGZI, "量子漫短剧", "1.4万AI漫剧·短剧·HLS秒播"))
+            add(Triple(PROVIDER_YAGUO, "芽果(星芽)", "红果同源·MP4全集秒播"))
+            add(Triple(PROVIDER_HEGUO, "河果(河马)", "河马剧场·720P全集秒播"))
+            add(Triple(PROVIDER_MAOGUO, "猫果(七猫)", "七猫精品·CDN全集秒播"))
+            add(Triple(PROVIDER_FEIFAN, "非凡分集短剧", "60-100集独立分集·秒播"))
+            add(Triple(PROVIDER_ZY360, "360爽文漫剧", "2.6万爽文AI漫剧·秒播"))
+            if (!httpsOnly) {
+                add(Triple(PROVIDER_XINGGUO, "星果(星星)", "多读精选·免登直连"))
+            }
+            add(Triple(PROVIDER_HONGGUO, "红果漫剧片单", "官方漫剧·跨源无缝播"))
+        }
         defs.map { (id, name, tag) ->
             async(threadPoolManager.probeIoDispatcher) {
                 val t0 = System.currentTimeMillis()
                 try {
                     val sample = when (id) {
+                        PROVIDER_BAOFENG -> fetchMacCmsCatalog(PROVIDER_BAOFENG, BAOFENG_CMS_URL, typeId = 68, page = 1)
+                        PROVIDER_LIANGZI -> fetchMacCmsCatalog(PROVIDER_LIANGZI, LIANGZI_CMS_URL, typeId = 52, page = 1)
                         PROVIDER_YAGUO -> fetchYaguoCatalog(page = 1)
+                        PROVIDER_HEGUO -> fetchHeguoCatalog(page = 1)
                         PROVIDER_MAOGUO -> fetchMaoguoCatalog(page = 1)
-                        PROVIDER_HONGGUO -> fetchHongguoCategory(CATEGORY_MANJU, page = 1)
+                        PROVIDER_FEIFAN -> fetchMacCmsCatalog(PROVIDER_FEIFAN, FEIFAN_CMS_URL, typeId = 36, page = 1)
+                        PROVIDER_ZY360 -> fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 46, page = 1)
                         PROVIDER_XINGGUO -> fetchXingguoCatalog()
+                        PROVIDER_HONGGUO -> fetchHongguoCategory(CATEGORY_MANJU, page = 1)
                         else -> emptyList()
                     }
                     val cost = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -246,7 +356,7 @@ class ShortDramaEngine(
                             available = true,
                             latencyMs = cost,
                             sampleCount = sample.size,
-                            note = "在线可用 (${sample.size}部)"
+                            note = "在线 (${sample.size}部)"
                         )
                     } else {
                         DramaProviderHealth(
@@ -255,9 +365,11 @@ class ShortDramaEngine(
                             tag = tag,
                             available = false,
                             latencyMs = cost,
-                            note = "返回空目录"
+                            note = "空目录"
                         )
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     DramaProviderHealth(
                         providerId = id,
@@ -265,7 +377,7 @@ class ShortDramaEngine(
                         tag = tag,
                         available = false,
                         latencyMs = System.currentTimeMillis() - t0,
-                        note = e.message?.take(32) ?: "连接超时"
+                        note = e.message?.take(28) ?: "连接超时"
                     )
                 }
             }
@@ -326,88 +438,172 @@ class ShortDramaEngine(
     }
 
     /**
-     * 按分类与来源聚合浏览漫剧/短剧列表
+     * 按分类与来源聚合浏览漫剧/短剧/国漫列表
      */
     suspend fun browseDramas(
         category: String,
         providerFilter: String = "all"
     ): List<DramaItem> = coroutineScope {
         val tasks = ArrayList<kotlinx.coroutines.Deferred<List<DramaItem>>>()
-
         fun want(pid: String): Boolean = providerFilter == "all" || providerFilter == pid
 
-        if (category == CATEGORY_MANJU || category == CATEGORY_AI) {
-            if (want(PROVIDER_HONGGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching { fetchHongguoCategory(category, page = 1) }.getOrDefault(emptyList())
-                })
+        when (category) {
+            CATEGORY_MANJU, CATEGORY_AI -> {
+                if (want(PROVIDER_BAOFENG)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_BAOFENG, BAOFENG_CMS_URL, typeId = 68, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_LIANGZI)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_LIANGZI, LIANGZI_CMS_URL, typeId = 52, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_ZY360)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 46, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_HONGGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchHongguoCategory(category, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_YAGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { searchYaguo("动漫").ifEmpty { fetchYaguoCatalog(page = 1).take(10) } }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_HEGUO) && providerFilter == PROVIDER_HEGUO) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchHeguoCatalog(page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_MAOGUO) && providerFilter == PROVIDER_MAOGUO) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { searchMaoguo("漫").ifEmpty { fetchMaoguoCatalog(page = 1) } }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_FEIFAN) && providerFilter == PROVIDER_FEIFAN) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_FEIFAN, FEIFAN_CMS_URL, typeId = 29, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_XINGGUO) && providerFilter == PROVIDER_XINGGUO) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchXingguoCatalog() }.getOrDefault(emptyList())
+                    })
+                }
             }
-            if (want(PROVIDER_YAGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching {
-                        if (category == CATEGORY_MANJU) {
-                            searchYaguo("动漫").ifEmpty { fetchYaguoCatalog(page = 1).take(12) }
-                        } else {
-                            fetchYaguoCatalog(page = 1).take(12)
-                        }
-                    }.getOrDefault(emptyList())
-                })
+
+            CATEGORY_DONGMAN -> {
+                if (want(PROVIDER_BAOFENG)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_BAOFENG, BAOFENG_CMS_URL, typeId = 40, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_LIANGZI)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_LIANGZI, LIANGZI_CMS_URL, typeId = 29, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_FEIFAN)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_FEIFAN, FEIFAN_CMS_URL, typeId = 29, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_ZY360)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 38, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
             }
-            if (want(PROVIDER_MAOGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching {
-                        if (category == CATEGORY_MANJU) {
-                            searchMaoguo("漫").ifEmpty { fetchMaoguoCatalog(page = 1).take(12) }
-                        } else {
-                            fetchMaoguoCatalog(page = 1).take(12)
-                        }
-                    }.getOrDefault(emptyList())
-                })
-            }
-        } else {
-            // 热播短剧 / 精选推荐：优先直连秒播率 100% 的芽果、猫果，同时融合红果真人剧与星果
-            if (want(PROVIDER_YAGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching { fetchYaguoCatalog(page = 1) }.getOrDefault(emptyList())
-                })
-            }
-            if (want(PROVIDER_MAOGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching { fetchMaoguoCatalog(page = 1) }.getOrDefault(emptyList())
-                })
-            }
-            if (want(PROVIDER_HONGGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching { fetchHongguoCategory(CATEGORY_HOT, page = 1) }.getOrDefault(emptyList())
-                })
-            }
-            if (want(PROVIDER_XINGGUO)) {
-                tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                    runCatching { fetchXingguoCatalog() }.getOrDefault(emptyList())
-                })
+
+            else -> {
+                // 热播短剧 / 精选推荐：优先 60~100 集独立分集竖屏短剧引擎（芽果、河果、猫果、非凡、星果）+ 暴风/量子/360
+                if (want(PROVIDER_YAGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchYaguoCatalog(page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_HEGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchHeguoCatalog(page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_MAOGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMaoguoCatalog(page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_FEIFAN)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_FEIFAN, FEIFAN_CMS_URL, typeId = 36, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_BAOFENG)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_BAOFENG, BAOFENG_CMS_URL, typeId = 58, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_LIANGZI)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_LIANGZI, LIANGZI_CMS_URL, typeId = 46, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_ZY360)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 46, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_XINGGUO)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchXingguoCatalog() }.getOrDefault(emptyList())
+                    })
+                }
+                if (want(PROVIDER_HONGGUO) && providerFilter == PROVIDER_HONGGUO) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchHongguoCategory(CATEGORY_HOT, page = 1) }.getOrDefault(emptyList())
+                    })
+                }
             }
         }
 
         val lists = tasks.awaitAll()
-        interleaveLists(lists)
+        cacheDramas(interleaveLists(lists))
     }
 
     /**
-     * 多源并发聚合搜索短剧 / 漫剧
+     * 多源并发聚合搜索短剧 / 漫剧 / 国漫
      */
     suspend fun searchDramas(
         keyword: String,
         providerFilter: String = "all"
     ): List<DramaItem> = coroutineScope {
         val kw = keyword.trim()
-        if (kw.isEmpty()) return@coroutineScope browseDramas(CATEGORY_HOT, providerFilter)
+        if (kw.isEmpty()) return@coroutineScope browseDramas(CATEGORY_MANJU, providerFilter)
 
         fun want(pid: String): Boolean = providerFilter == "all" || providerFilter == pid
-
         val jobs = ArrayList<kotlinx.coroutines.Deferred<List<DramaItem>>>()
+
+        if (want(PROVIDER_BAOFENG)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchMacCms(PROVIDER_BAOFENG, BAOFENG_CMS_URL, BAOFENG_GREEN_TYPES, kw) }.getOrDefault(emptyList())
+            })
+        }
+        if (want(PROVIDER_LIANGZI)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchMacCms(PROVIDER_LIANGZI, LIANGZI_CMS_URL, LIANGZI_GREEN_TYPES, kw) }.getOrDefault(emptyList())
+            })
+        }
         if (want(PROVIDER_YAGUO)) {
             jobs.add(async(threadPoolManager.probeIoDispatcher) {
                 runCatching { searchYaguo(kw) }.getOrDefault(emptyList())
+            })
+        }
+        if (want(PROVIDER_HEGUO)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchHeguo(kw) }.getOrDefault(emptyList())
             })
         }
         if (want(PROVIDER_MAOGUO)) {
@@ -415,9 +611,14 @@ class ShortDramaEngine(
                 runCatching { searchMaoguo(kw) }.getOrDefault(emptyList())
             })
         }
-        if (want(PROVIDER_HONGGUO)) {
+        if (want(PROVIDER_FEIFAN)) {
             jobs.add(async(threadPoolManager.probeIoDispatcher) {
-                runCatching { searchHongguo(kw) }.getOrDefault(emptyList())
+                runCatching { searchMacCms(PROVIDER_FEIFAN, FEIFAN_CMS_URL, FEIFAN_GREEN_TYPES, kw) }.getOrDefault(emptyList())
+            })
+        }
+        if (want(PROVIDER_ZY360)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchMacCms(PROVIDER_ZY360, ZY360_CMS_URL, ZY360_GREEN_TYPES, kw) }.getOrDefault(emptyList())
             })
         }
         if (want(PROVIDER_XINGGUO)) {
@@ -425,37 +626,68 @@ class ShortDramaEngine(
                 runCatching { searchXingguo(kw) }.getOrDefault(emptyList())
             })
         }
+        if (want(PROVIDER_HONGGUO)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchHongguo(kw) }.getOrDefault(emptyList())
+            })
+        }
 
-        interleaveLists(jobs.awaitAll())
+        cacheDramas(interleaveLists(jobs.awaitAll()))
     }
 
     /**
      * 拉取某部短剧/漫剧的全部分集列表
      */
     suspend fun loadEpisodes(drama: DramaItem): List<DramaEpisode> = withContext(threadPoolManager.probeIoDispatcher) {
-        when (drama.providerId) {
+        episodeListCache[drama.id]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+
+        val loaded = when (drama.providerId) {
+            PROVIDER_BAOFENG -> fetchMacCmsEpisodes(PROVIDER_BAOFENG, BAOFENG_CMS_URL, drama.sourceId)
+            PROVIDER_LIANGZI -> fetchMacCmsEpisodes(PROVIDER_LIANGZI, LIANGZI_CMS_URL, drama.sourceId)
+            PROVIDER_FEIFAN -> fetchMacCmsEpisodes(PROVIDER_FEIFAN, FEIFAN_CMS_URL, drama.sourceId)
+            PROVIDER_ZY360 -> fetchMacCmsEpisodes(PROVIDER_ZY360, ZY360_CMS_URL, drama.sourceId)
             PROVIDER_YAGUO -> fetchYaguoEpisodes(drama.sourceId)
+            PROVIDER_HEGUO -> fetchHeguoEpisodes(drama.sourceId)
             PROVIDER_MAOGUO -> fetchMaoguoEpisodes(drama.sourceId)
             PROVIDER_XINGGUO -> fetchXingguoEpisodes(drama.sourceId)
             PROVIDER_HONGGUO -> fetchHongguoEpisodes(drama)
             else -> emptyList()
         }
+        if (loaded.isNotEmpty()) {
+            episodeListCache[drama.id] = loaded
+        }
+        loaded
     }
 
     /**
-     * 将分集解析为可直接送入 ExoPlayer 的最终视频流 URL（对直链源零延迟返回；对红果源按需动态换取签名播放流，并支持同名跨源兜底）
+     * 将分集解析为可直接送入 ExoPlayer 的最终视频流 URL：
+     * - 对 MacCMS (.m3u8) / 芽果 (.mp4) / 猫果 (.mp4) / 星果 (.mp4) 零延迟直接返回；
+     * - 对河果 (heguo://) 动态提取章节页 720p MP4 直链；
+     * - 对红果 (hongguo://) 优先请求官方流，若遇 DRM/地域限制则并发跨 7 大直连源同名精准匹配衔接播放。
      */
     suspend fun resolvePlayableEpisode(
         drama: DramaItem,
         episode: DramaEpisode
     ): DramaEpisode = withContext(threadPoolManager.probeIoDispatcher) {
         val raw = episode.playTokenOrUrl
+        if (raw.startsWith(HEGUO_LAZY_PREFIX)) {
+            val pageUrl = raw.removePrefix(HEGUO_LAZY_PREFIX)
+            val mp4 = resolveHeguoEpisodeStream(pageUrl)
+                ?: throw IllegalStateException("河果该集视频流解析失败，请重试或切换其他源")
+            return@withContext episode.copy(
+                playTokenOrUrl = mp4,
+                referer = pageUrl,
+                userAgent = MOBILE_UA
+            )
+        }
+
         if (!raw.startsWith(HONGGUO_LAZY_PREFIX)) {
             return@withContext episode
         }
+
         val vid = raw.removePrefix(HONGGUO_LAZY_PREFIX).substringBefore('|')
 
-        // 1. 优先请求红果官方移动端 multi_video_model/v1/ 接口（国内家庭宽带与移动网络直出高码率 MP4）
+        // 1. 尝试红果移动端 multi_video_model/v1/ 直连
         resolveHongguoDirectStream(vid)?.let { resolved ->
             return@withContext episode.copy(
                 playTokenOrUrl = resolved.first,
@@ -464,38 +696,453 @@ class ShortDramaEngine(
             )
         }
 
-        // 2. 若当前处于海外节点或受地域策略限制，自动跨源检索芽果/猫果同名剧集对应集数无缝衔接播放
-        val cleanTitle = drama.title.replace(Regex("""[《》【】\[\]\s]+"""), "").take(12)
-        if (cleanTitle.isNotEmpty()) {
-            val crossYaguo = runCatching { searchYaguo(cleanTitle) }.getOrDefault(emptyList())
-                .firstOrNull { it.title.contains(cleanTitle.take(4)) || cleanTitle.contains(it.title.take(4)) }
-            if (crossYaguo != null) {
-                val eps = runCatching { fetchYaguoEpisodes(crossYaguo.sourceId) }.getOrDefault(emptyList())
-                val matched = eps.firstOrNull { it.index == episode.index } ?: eps.getOrNull(episode.index - 1)
-                if (matched != null) return@withContext matched
+        // 2. 并发跨 7 大无加密直连源检索同名剧集对应集数无缝衔接
+        val cleanTitle = drama.title
+            .replace(Regex("""[《》【】\[\]()（）:：·\s]+"""), "")
+            .take(10)
+        if (cleanTitle.length >= 2) {
+            val crossCandidates = coroutineScope {
+                listOf(
+                    async { runCatching { searchYaguo(cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchHeguo(cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchMaoguo(cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchMacCms(PROVIDER_BAOFENG, BAOFENG_CMS_URL, BAOFENG_GREEN_TYPES, cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchMacCms(PROVIDER_LIANGZI, LIANGZI_CMS_URL, LIANGZI_GREEN_TYPES, cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchMacCms(PROVIDER_FEIFAN, FEIFAN_CMS_URL, FEIFAN_GREEN_TYPES, cleanTitle) }.getOrDefault(emptyList()) },
+                    async { runCatching { searchMacCms(PROVIDER_ZY360, ZY360_CMS_URL, ZY360_GREEN_TYPES, cleanTitle) }.getOrDefault(emptyList()) }
+                ).awaitAll().flatten()
             }
-
-            val crossMaoguo = runCatching { searchMaoguo(cleanTitle) }.getOrDefault(emptyList())
-                .firstOrNull { it.title.contains(cleanTitle.take(4)) || cleanTitle.contains(it.title.take(4)) }
-            if (crossMaoguo != null) {
-                val eps = runCatching { fetchMaoguoEpisodes(crossMaoguo.sourceId) }.getOrDefault(emptyList())
-                val matched = eps.firstOrNull { it.index == episode.index } ?: eps.getOrNull(episode.index - 1)
-                if (matched != null) return@withContext matched
+            val keyPrefix = cleanTitle.take(4)
+            val bestMatch = crossCandidates.firstOrNull { cand ->
+                cand.title.contains(keyPrefix) || cleanTitle.contains(cand.title.take(4))
+            }
+            if (bestMatch != null) {
+                val eps = runCatching { loadEpisodes(bestMatch) }.getOrDefault(emptyList())
+                val targetEp = eps.firstOrNull { it.index == episode.index }
+                    ?: eps.getOrNull((episode.index - 1).coerceAtLeast(0))
+                    ?: eps.firstOrNull()
+                if (targetEp != null) {
+                    return@withContext resolvePlayableEpisode(bestMatch, targetEp)
+                }
             }
         }
 
-        throw IllegalStateException("红果官方流仅限中国大陆网络直连，可切换至「芽果/猫果」源直接秒播")
+        throw IllegalStateException("该红果剧集启用了版权 DRM 保护，建议切至「暴风/量子/芽果/河果」源秒播")
+    }
+
+    /* ==================== 影视仓 (TVBox) 原生直连配置与 MacCMS 本机网关构建 ==================== */
+
+    /**
+     * 方案 A：生成零依赖、免 JAR 插件、永久独立可用的「影视仓原生漫剧/短剧直连单仓 JSON」
+     * 原理：采用全部影视仓/TVBox/OK影视 100% 原生支持的 MacCMS JSON API (type: 1) + 绿色分类白名单，
+     * 即使彻底关闭本助手，保存至手机/电视依然可永久直连搜看 7 万+ 部 AI漫剧、爽文短剧与国漫！
+     */
+    fun buildStandaloneTvBoxSingleRepoJson(liveTxtUrl: String = ""): String {
+        val sites = buildJsonArray {
+            add(
+                buildJsonObject {
+                    put("key", "ysc_direct_baofeng_manju")
+                    put("name", "🎬 暴风｜AI漫剧·短剧直连")
+                    put("type", 1)
+                    put("api", BAOFENG_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("filterable", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("AI漫剧"))
+                        add(JsonPrimitive("短剧大全"))
+                        add(JsonPrimitive("反转爽文"))
+                        add(JsonPrimitive("国产动漫"))
+                        add(JsonPrimitive("日韩动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_direct_liangzi_manju")
+                    put("name", "⚡ 量子｜AI漫剧·短剧直连")
+                    put("type", 1)
+                    put("api", LIANGZI_CMS_URL)
+                    put("playUrl", "")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("filterable", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("AI漫剧"))
+                        add(JsonPrimitive("短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                        add(JsonPrimitive("日韩动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_direct_feifan_duanju")
+                    put("name", "🔥 非凡｜分集短剧·国漫直连")
+                    put("type", 1)
+                    put("api", FEIFAN_CMS_URL)
+                    put("playUrl", "")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("filterable", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                        add(JsonPrimitive("日韩动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_direct_360_duanju")
+                    put("name", "💎 360｜爽文漫剧·国漫直连")
+                    put("type", 1)
+                    put("api", ZY360_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("filterable", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("爽文短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                        add(JsonPrimitive("日韩动漫"))
+                    })
+                }
+            )
+        }
+
+        val root = buildJsonObject {
+            put("spider", "")
+            put("wallpaper", "https://picsum.photos/1280/720/?blur=2")
+            put("sites", sites)
+            if (liveTxtUrl.isNotBlank()) {
+                put(
+                    "lives",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("name", "📺 助手优选防试音直播")
+                                put("type", 0)
+                                put("url", liveTxtUrl)
+                                put("epg", "https://epg.112114.xyz/?ch={name}&date={date}")
+                            }
+                        )
+                    }
+                )
+            }
+        }
+        return json.encodeToString(JsonObject.serializer(), root)
     }
 
     /**
-     * 导出已测速可用的短剧/漫剧接口仓为 TVBox 多仓 JSON
+     * 方案 B：生成挂载于本机 127.0.0.1:9898 或局域网 IP:9898 的「全果系+AI漫剧+优选直播 超级直连单仓」(/ysc_direct.json)
+     * 把原本需要专有协议签名的「芽果、河果、猫果、星果」实时转换为影视仓原生可读的 MacCMS JSON (type: 1) 接口！
      */
-    fun buildTvBoxExportJson(repos: List<DramaExportRepoItem>): String {
+    fun buildGatewayTvBoxSingleRepoJson(baseOrigin: String): String {
+        val cleanBase = baseOrigin.trimEnd('/')
+        val sites = buildJsonArray {
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_baofeng")
+                    put("name", "🎬 暴风｜AI漫剧·短剧(免插件直连)")
+                    put("type", 1)
+                    put("api", BAOFENG_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("AI漫剧"))
+                        add(JsonPrimitive("短剧大全"))
+                        add(JsonPrimitive("反转爽文"))
+                        add(JsonPrimitive("国产动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_yaguo")
+                    put("name", "🌱 芽果｜星芽热播短剧(助手实时网关)")
+                    put("type", 1)
+                    put("api", "$cleanBase/api/cms/$PROVIDER_YAGUO")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_heguo")
+                    put("name", "🌊 河果｜河马720P短剧(助手实时网关)")
+                    put("type", 1)
+                    put("api", "$cleanBase/api/cms/$PROVIDER_HEGUO")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_maoguo")
+                    put("name", "🐱 猫果｜七猫精品短剧(助手实时网关)")
+                    put("type", 1)
+                    put("api", "$cleanBase/api/cms/$PROVIDER_MAOGUO")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_liangzi")
+                    put("name", "⚡ 量子｜AI漫剧·短剧(免插件直连)")
+                    put("type", 1)
+                    put("api", LIANGZI_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("AI漫剧"))
+                        add(JsonPrimitive("短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_feifan")
+                    put("name", "🔥 非凡｜独立分集短剧(免插件直连)")
+                    put("type", 1)
+                    put("api", FEIFAN_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_360")
+                    put("name", "💎 360｜爽文AI漫剧(免插件直连)")
+                    put("type", 1)
+                    put("api", ZY360_CMS_URL)
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                    put("categories", buildJsonArray {
+                        add(JsonPrimitive("爽文短剧"))
+                        add(JsonPrimitive("国产动漫"))
+                    })
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_xingguo")
+                    put("name", "⭐ 星果｜多读精选短剧(助手实时网关)")
+                    put("type", 1)
+                    put("api", "$cleanBase/api/cms/$PROVIDER_XINGGUO")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                }
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("spider", "")
+            put("sites", sites)
+            put(
+                "lives",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "📺 助手实测防试音直播源")
+                            put("type", 0)
+                            put("url", "$cleanBase/live.txt")
+                            put("epg", "https://epg.112114.xyz/?ch={name}&date={date}")
+                        }
+                    )
+                }
+            )
+        }
+        return json.encodeToString(JsonObject.serializer(), payload)
+    }
+
+    /**
+     * 处理来自影视仓 / TVBox 的标准 MacCMS V10 JSON 请求 (/api/cms/{provider}?ac=...&pg=...&wd=...&ids=...)
+     */
+    suspend fun serveMacCmsGatewayJson(
+        providerId: String,
+        queryParams: Map<String, String>,
+        baseOrigin: String
+    ): String {
+        val cleanBase = baseOrigin.trimEnd('/')
+        val ac = queryParams["ac"].orEmpty().lowercase(Locale.ROOT)
+        val wd = queryParams["wd"].orEmpty().trim()
+        val pg = queryParams["pg"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val idsRaw = queryParams["ids"].orEmpty().trim()
+        val typeId = queryParams["t"].orEmpty().trim()
+
+        // 1. 详情/播放列表查询 (?ac=detail&ids=... 或 ?ac=videolist&ids=...)
+        if (idsRaw.isNotEmpty()) {
+            val idList = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val detailJsonList = buildJsonArray {
+                for (rawId in idList) {
+                    val sourceId = rawId.substringAfter(':')
+                    val fullId = "$providerId:$sourceId"
+                    val cachedDrama = dramaMetaCache[fullId] ?: DramaItem(
+                        id = fullId,
+                        providerId = providerId,
+                        providerName = providerDisplayName(providerId),
+                        sourceId = sourceId,
+                        title = "短剧 $sourceId",
+                        category = "热播短剧"
+                    )
+                    val eps = runCatching { loadEpisodes(cachedDrama) }.getOrDefault(emptyList())
+                    val playUrlJoined = eps.joinToString("#") { ep ->
+                        val streamUrl = if (ep.playTokenOrUrl.startsWith("http://", ignoreCase = true) ||
+                            ep.playTokenOrUrl.startsWith("https://", ignoreCase = true)
+                        ) {
+                            ep.playTokenOrUrl
+                        } else {
+                            "$cleanBase/api/play/$providerId/${URLEncoder.encode(sourceId, "UTF-8")}/${ep.index}"
+                        }
+                        val cleanTitle = ep.title.replace("#", " ").replace("$", " ")
+                        "$cleanTitle$$streamUrl"
+                    }
+                    add(
+                        buildJsonObject {
+                            put("vod_id", sourceId)
+                            put("vod_name", cachedDrama.title)
+                            put("vod_pic", cachedDrama.coverUrl)
+                            put("type_name", cachedDrama.category)
+                            put("vod_remarks", cachedDrama.remark.ifBlank { "共${eps.size}集" })
+                            put("vod_content", cachedDrama.intro.ifBlank { "${cachedDrama.providerName} · 高清全集自动连播" })
+                            put("vod_play_from", "${providerDisplayName(providerId)}直连")
+                            put("vod_play_url", playUrlJoined)
+                        }
+                    )
+                }
+            }
+            val resp = buildJsonObject {
+                put("code", 1)
+                put("msg", "数据列表")
+                put("page", 1)
+                put("pagecount", 1)
+                put("limit", "20")
+                put("total", detailJsonList.size)
+                put("list", detailJsonList)
+            }
+            return compactJson.encodeToString(JsonObject.serializer(), resp)
+        }
+
+        // 2. 目录或搜索查询
+        val dramas = runCatching {
+            when {
+                wd.isNotEmpty() -> when (providerId) {
+                    PROVIDER_YAGUO -> searchYaguo(wd)
+                    PROVIDER_HEGUO -> searchHeguo(wd)
+                    PROVIDER_MAOGUO -> searchMaoguo(wd)
+                    PROVIDER_XINGGUO -> searchXingguo(wd)
+                    else -> searchDramas(wd, providerId)
+                }
+                typeId == "2" && providerId == PROVIDER_YAGUO -> searchYaguo("漫").ifEmpty { fetchYaguoCatalog(pg) }
+                else -> when (providerId) {
+                    PROVIDER_YAGUO -> fetchYaguoCatalog(pg)
+                    PROVIDER_HEGUO -> fetchHeguoCatalog(pg)
+                    PROVIDER_MAOGUO -> fetchMaoguoCatalog(pg)
+                    PROVIDER_XINGGUO -> fetchXingguoCatalog()
+                    else -> browseDramas(CATEGORY_HOT, providerId)
+                }
+            }
+        }.getOrDefault(emptyList())
+        cacheDramas(dramas)
+
+        val classArr = buildJsonArray {
+            add(buildJsonObject { put("type_id", 1); put("type_name", "热播短剧") })
+            add(buildJsonObject { put("type_id", 2); put("type_name", "漫剧精选") })
+        }
+
+        val listArr = buildJsonArray {
+            for (d in dramas) {
+                add(
+                    buildJsonObject {
+                        put("vod_id", d.sourceId)
+                        put("vod_name", d.title)
+                        put("vod_pic", d.coverUrl)
+                        put("type_id", 1)
+                        put("type_name", d.category)
+                        put("vod_remarks", d.remark)
+                        if (ac == "videolist") {
+                            put("vod_play_from", "${providerDisplayName(providerId)}直连")
+                            put("vod_play_url", "点击选集$$cleanBase/api/play/$providerId/${URLEncoder.encode(d.sourceId, "UTF-8")}/1")
+                        }
+                    }
+                )
+            }
+        }
+
+        val root = buildJsonObject {
+            put("code", 1)
+            put("msg", "数据列表")
+            put("page", pg)
+            put("pagecount", 20)
+            put("limit", "24")
+            put("total", (dramas.size * 10).coerceAtLeast(dramas.size))
+            put("class", classArr)
+            put("list", listArr)
+        }
+        return compactJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    /**
+     * 为影视仓网关 /api/play/{provider}/{sourceId}/{epIndex} 动态解析 302 跳转真实视频流地址
+     */
+    suspend fun resolveGatewayRedirectUrl(
+        providerId: String,
+        sourceId: String,
+        episodeIndex: Int
+    ): String? {
+        val fullId = "$providerId:$sourceId"
+        val drama = dramaMetaCache[fullId] ?: DramaItem(
+            id = fullId,
+            providerId = providerId,
+            providerName = providerDisplayName(providerId),
+            sourceId = sourceId,
+            title = sourceId
+        )
+        val eps = runCatching { loadEpisodes(drama) }.getOrDefault(emptyList())
+        val ep = eps.firstOrNull { it.index == episodeIndex }
+            ?: eps.getOrNull((episodeIndex - 1).coerceAtLeast(0))
+            ?: eps.firstOrNull()
+            ?: return null
+        val resolved = runCatching { resolvePlayableEpisode(drama, ep) }.getOrNull() ?: return null
+        return resolved.playTokenOrUrl.takeIf { it.startsWith("http", ignoreCase = true) }
+    }
+
+    private fun providerDisplayName(providerId: String): String = when (providerId) {
+        PROVIDER_BAOFENG -> "暴风漫短剧"
+        PROVIDER_LIANGZI -> "量子漫短剧"
+        PROVIDER_YAGUO -> "芽果短剧"
+        PROVIDER_HEGUO -> "河果剧场"
+        PROVIDER_MAOGUO -> "猫果短剧"
+        PROVIDER_FEIFAN -> "非凡短剧"
+        PROVIDER_ZY360 -> "360漫短剧"
+        PROVIDER_XINGGUO -> "星果短剧"
+        PROVIDER_HONGGUO -> "红果漫剧"
+        else -> "短剧"
+    }
+
+    /**
+     * 导出已测速可用的短剧/漫剧接口仓为 TVBox 多仓 JSON（首条自动内置免插件直连单仓提示或在线精品仓）
+     */
+    fun buildTvBoxExportJson(repos: List<DramaExportRepoItem>, gatewayUrl: String = ""): String {
         val okList = repos.filter { it.available }
         val payload = buildJsonObject {
             put(
                 "urls",
                 buildJsonArray {
+                    if (gatewayUrl.isNotBlank()) {
+                        add(
+                            buildJsonObject {
+                                put("url", gatewayUrl)
+                                put("name", "🚀 助手漫剧短剧全聚合直连仓")
+                            }
+                        )
+                    }
                     okList.forEach { repo ->
                         add(
                             buildJsonObject {
@@ -537,6 +1184,123 @@ class ShortDramaEngine(
                 exportedAt = exportedAt
             )
         )
+    }
+
+    /* ==================== 0. 标准绿色 MacCMS V10 (暴风 / 量子 / 非凡 / 360) 漫剧与短剧实现 ==================== */
+
+    private suspend fun fetchMacCmsCatalog(
+        providerId: String,
+        cmsBaseUrl: String,
+        typeId: Int,
+        page: Int = 1
+    ): List<DramaItem> {
+        val url = "${cmsBaseUrl}?ac=videolist&t=$typeId&pg=$page"
+        val resp = httpClient.fetch(
+            rawUrl = url,
+            connectTimeoutMs = 4500L,
+            readTimeoutMs = 6000L,
+            headers = mapOf("User-Agent" to MOBILE_UA)
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
+        return parseMacCmsList(providerId, root.arr("list").orEmpty(), allowedTypes = null)
+    }
+
+    private suspend fun searchMacCms(
+        providerId: String,
+        cmsBaseUrl: String,
+        allowedTypes: Set<Int>,
+        keyword: String
+    ): List<DramaItem> {
+        val encoded = URLEncoder.encode(keyword, "UTF-8")
+        val url = "${cmsBaseUrl}?ac=videolist&wd=$encoded&pg=1"
+        val resp = httpClient.fetch(
+            rawUrl = url,
+            connectTimeoutMs = 4500L,
+            readTimeoutMs = 6000L,
+            headers = mapOf("User-Agent" to MOBILE_UA)
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
+        return parseMacCmsList(providerId, root.arr("list").orEmpty(), allowedTypes = allowedTypes)
+    }
+
+    private suspend fun fetchMacCmsEpisodes(
+        providerId: String,
+        cmsBaseUrl: String,
+        sourceId: String
+    ): List<DramaEpisode> {
+        episodeListCache["$providerId:$sourceId"]?.takeIf { it.isNotEmpty() }?.let { return it }
+        val url = "${cmsBaseUrl}?ac=videolist&ids=${URLEncoder.encode(sourceId, "UTF-8")}"
+        val resp = httpClient.fetch(
+            rawUrl = url,
+            connectTimeoutMs = 4500L,
+            readTimeoutMs = 6000L,
+            headers = mapOf("User-Agent" to MOBILE_UA)
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
+        val node = root.arr("list")?.firstOrNull() as? JsonObject ?: return emptyList()
+        val eps = parseMacCmsEpisodes(
+            vodPlayFrom = node.str("vod_play_from"),
+            vodPlayUrl = node.str("vod_play_url")
+        )
+        if (eps.isNotEmpty()) {
+            episodeListCache["$providerId:$sourceId"] = eps
+        }
+        return eps
+    }
+
+    private fun parseMacCmsList(
+        providerId: String,
+        rows: List<JsonElement>,
+        allowedTypes: Set<Int>?
+    ): List<DramaItem> {
+        val out = ArrayList<DramaItem>(rows.size)
+        val provLabel = providerDisplayName(providerId)
+        for (el in rows) {
+            val node = el as? JsonObject ?: continue
+            val tid = node.num("type_id")
+            if (allowedTypes != null && tid !in allowedTypes) continue
+            val sid = node.str("vod_id")
+            val title = node.str("vod_name").trim()
+            val catName = node.str("type_name").ifBlank { "漫剧/短剧" }
+            if (sid.isBlank() || !isGreenItem(title, catName)) continue
+
+            val eps = parseMacCmsEpisodes(node.str("vod_play_from"), node.str("vod_play_url"))
+            if (eps.isNotEmpty()) {
+                episodeListCache["$providerId:$sid"] = eps
+            }
+            val cover = node.str("vod_pic")
+            val remarks = node.str("vod_remarks").ifBlank {
+                if (eps.size > 1) "共${eps.size}集" else "全集直连"
+            }
+            val intro = node.str("vod_content", "vod_blurb")
+                .replace(Regex("""<[^>]+>"""), "")
+                .trim()
+
+            out.add(
+                DramaItem(
+                    id = "$providerId:$sid",
+                    providerId = providerId,
+                    providerName = provLabel,
+                    sourceId = sid,
+                    title = title,
+                    coverUrl = cover,
+                    category = catName,
+                    episodeCount = eps.size.coerceAtLeast(1),
+                    remark = remarks,
+                    intro = intro
+                )
+            )
+        }
+        return out
     }
 
     /* ==================== 1. 芽果 (星芽短剧) 实现 ==================== */
@@ -678,7 +1442,172 @@ class ShortDramaEngine(
         return episodes.sortedBy { it.index }
     }
 
-    /* ==================== 2. 猫果 (七猫短剧) 实现 ==================== */
+    /* ==================== 2. 河果 (河马剧场 kuaikaw.cn，源自 guoapp) 实现 ==================== */
+
+    private suspend fun fetchHeguoCatalog(page: Int = 1): List<DramaItem> {
+        val url = if (page <= 1) "$HEGUO_BASE_URL/" else "$HEGUO_BASE_URL/browse/0/$page"
+        val resp = httpClient.fetch(
+            rawUrl = url,
+            headers = mapOf(
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HEGUO_BASE_URL/"
+            )
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+        val pageProps = extractNextDataPageProps(html) ?: return emptyList()
+        val out = ArrayList<DramaItem>()
+        val seen = HashSet<String>()
+        collectHeguoBooksRecursive(pageProps, out, seen)
+        return out
+    }
+
+    private suspend fun searchHeguo(keyword: String): List<DramaItem> {
+        val body = buildJsonObject {
+            put("sourceType", 1)
+            put("keyword", keyword)
+            put("index", 1)
+        }
+        val resp = httpClient.fetch(
+            rawUrl = "$HEGUO_BASE_URL/seo/video/6007",
+            headers = mapOf(
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HEGUO_BASE_URL/",
+                "pname" to "www.kuaikaw.cn"
+            ),
+            method = "POST",
+            postBodyBytes = compactJson.encodeToString(JsonObject.serializer(), body).toByteArray(StandardCharsets.UTF_8)
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
+        val out = ArrayList<DramaItem>()
+        val seen = HashSet<String>()
+        collectHeguoBooksRecursive(root, out, seen)
+        return out
+    }
+
+    private fun collectHeguoBooksRecursive(
+        el: JsonElement,
+        out: MutableList<DramaItem>,
+        seen: MutableSet<String>
+    ) {
+        when (el) {
+            is JsonObject -> {
+                val bid = el.str("bookId", "book_id")
+                val name = el.str("bookName", "title", "book_name")
+                if (bid.isNotBlank() && name.isNotBlank() && isGreenItem(name, "") && seen.add(bid)) {
+                    val cover = el.str("coverWap", "cover", "bookPic", "thumbUrl")
+                    val total = el.num("totalChapterNum", "chapterCount", "episodeCount", "lastChapterNum")
+                    val status = el.str("statusDesc", "writeStatus")
+                    val intro = el.str("introduction", "desc", "bookDesc")
+                    out.add(
+                        DramaItem(
+                            id = "$PROVIDER_HEGUO:$bid",
+                            providerId = PROVIDER_HEGUO,
+                            providerName = "河果剧场",
+                            sourceId = bid,
+                            title = name,
+                            coverUrl = cover,
+                            category = "河马短剧",
+                            episodeCount = total,
+                            remark = when {
+                                total > 0 -> "共${total}集"
+                                status.isNotBlank() -> status
+                                else -> "720P直连"
+                            },
+                            intro = intro
+                        )
+                    )
+                }
+                for ((_, child) in el) {
+                    collectHeguoBooksRecursive(child, out, seen)
+                }
+            }
+            is JsonArray -> {
+                for (child in el) collectHeguoBooksRecursive(child, out, seen)
+            }
+            else -> Unit
+        }
+    }
+
+    private suspend fun fetchHeguoEpisodes(sourceId: String): List<DramaEpisode> {
+        val dramaUrl = "$HEGUO_BASE_URL/drama/${URLEncoder.encode(sourceId, "UTF-8")}"
+        val resp = httpClient.fetch(
+            rawUrl = dramaUrl,
+            headers = mapOf(
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HEGUO_BASE_URL/"
+            )
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+        val pageProps = extractNextDataPageProps(html) ?: return emptyList()
+
+        // 预先提取详情页内已内联的章节直链 MP4（前 15 集通常直接包含在详情页 HTML 中，实现 0 延迟起播）
+        val inlineMp4s = DIRECT_MEDIA_URL_REGEX.findAll(html.replace("\\/", "/"))
+            .map { it.value }
+            .distinct()
+            .toList()
+
+        val chapters = pageProps.arr("chapterList").orEmpty()
+        val episodes = ArrayList<DramaEpisode>(chapters.size)
+        for ((idx, el) in chapters.withIndex()) {
+            val ch = el as? JsonObject ?: continue
+            val cid = ch.str("chapterId", "chapter_id", "id")
+            if (cid.isBlank()) continue
+            val num = ch.num("chapterNum", "sort", "index").let { if (it > 0) it else idx + 1 }
+            val matchedInline = inlineMp4s.firstOrNull { it.contains("/${cid}_") || it.contains("/$cid.") }
+            val epPageUrl = "$HEGUO_BASE_URL/episode/$sourceId/$cid"
+            episodes.add(
+                DramaEpisode(
+                    index = num,
+                    title = "第${num}集",
+                    playTokenOrUrl = matchedInline ?: "$HEGUO_LAZY_PREFIX$epPageUrl",
+                    referer = "$HEGUO_BASE_URL/",
+                    userAgent = MOBILE_UA
+                )
+            )
+        }
+        return episodes.sortedBy { it.index }
+    }
+
+    private suspend fun resolveHeguoEpisodeStream(episodePageUrl: String): String? {
+        val cid = episodePageUrl.trimEnd('/').substringAfterLast('/')
+        val resp = httpClient.fetch(
+            rawUrl = episodePageUrl,
+            headers = mapOf(
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HEGUO_BASE_URL/"
+            )
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return null
+        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+
+        extractNextDataPageProps(html)?.let { props ->
+            val videoVo = props.obj("chapterInfo")?.obj("chapterVideoVo")
+            if (videoVo != null) {
+                val direct = videoVo.str("mp4", "mp4720p", "vodMp4Url")
+                if (direct.startsWith("http", ignoreCase = true)) return direct
+            }
+        }
+
+        val allMedia = DIRECT_MEDIA_URL_REGEX.findAll(html.replace("\\/", "/"))
+            .map { it.value }
+            .distinct()
+            .toList()
+        return allMedia.firstOrNull { cid.isNotBlank() && (it.contains("/${cid}_") || it.contains("/$cid.")) }
+            ?: allMedia.firstOrNull()
+    }
+
+    private fun extractNextDataPageProps(html: String): JsonObject? {
+        val rawJson = NEXT_DATA_REGEX.find(html)?.groupValues?.getOrNull(1) ?: return null
+        val root = runCatching { compactJson.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return null
+        return root.obj("props")?.obj("pageProps") ?: root
+    }
+
+    /* ==================== 3. 猫果 (七猫短剧) 实现 ==================== */
 
     private suspend fun fetchMaoguoCatalog(page: Int = 1): List<DramaItem> {
         val headers = buildMaoguoHeaders()
@@ -758,18 +1687,20 @@ class ShortDramaEngine(
         return episodes.sortedBy { it.index }
     }
 
-    /* ==================== 3. 红果漫剧 / 真人剧 / AI漫剧 实现 ==================== */
+    /* ==================== 4. 红果漫剧 / 真人剧 / AI漫剧 (对齐 2026 recommendList 结构) ==================== */
 
     private suspend fun fetchHongguoCategory(category: String, page: Int = 1): List<DramaItem> {
         val slug = when (category) {
             CATEGORY_MANJU -> "comic-drama"
             CATEGORY_AI -> "ai-drama"
+            CATEGORY_DONGMAN -> "comic"
             else -> "real-drama"
         }
         val resp = httpClient.fetch(
             rawUrl = "$HONGGUO_WEB_URL/category/$slug?page=$page",
             headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HONGGUO_WEB_URL/",
                 "Accept" to "text/html,application/xhtml+xml"
             )
         )
@@ -781,23 +1712,54 @@ class ShortDramaEngine(
         val out = ArrayList<DramaItem>()
         for ((_, pageVal) in loaderData) {
             val pageObj = pageVal as? JsonObject ?: continue
-            val listArr = pageObj.arr("seriesList")
+            val listArr = pageObj.arr("recommendList")
+                ?: pageObj.arr("seriesList")
                 ?: pageObj.obj("categoryData")?.arr("seriesList")
                 ?: pageObj.arr("list")
                 ?: continue
             for (itemEl in listArr) {
-                val node = itemEl as? JsonObject ?: continue
-                val sid = node.str("series_id", "seriesId", "book_id", "id")
-                val title = node.str("series_name", "title", "book_name", "name")
+                val rawNode = itemEl as? JsonObject ?: continue
+                val node = rawNode.obj("video_data") ?: rawNode
+                val sid = node.str("series_id_str", "series_id", "seriesId", "book_id", "id")
+                    .ifBlank { rawNode.str("series_id_str", "series_id", "id") }
+                val title = node.str("series_title", "series_name", "title", "book_name", "name")
+                    .ifBlank { rawNode.str("series_name", "name", "title") }
                 if (sid.isBlank() || !isGreenItem(title, category)) continue
-                val cover = node.str("cover", "thumb_url", "cover_url")
+                val cover = node.str("series_cover", "cover", "thumb_url", "cover_url")
+                    .ifBlank { rawNode.str("series_cover", "cover") }
                 val epCnt = node.num("episode_cnt", "total_episode", "serial_count")
-                val intro = node.str("abstract", "intro", "desc")
+                val intro = node.str("series_intro", "video_desc", "abstract", "intro", "desc")
+                    .ifBlank { rawNode.str("series_intro", "intro") }
                 val tagLabel = when (slug) {
                     "comic-drama" -> "漫剧"
                     "ai-drama" -> "AI漫剧"
+                    "comic" -> "动漫"
                     else -> "真人短剧"
                 }
+
+                // 若目录项已携带 vid_list（字符串数组），顺带预热分集缓存
+                val inlineVids = rawNode.arr("vid_list") ?: node.arr("vid_list")
+                if (inlineVids != null && inlineVids.isNotEmpty()) {
+                    val prebuilt = ArrayList<DramaEpisode>(inlineVids.size)
+                    for ((idx, vEl) in inlineVids.withIndex()) {
+                        val vid = (vEl as? JsonPrimitive)?.content?.trim()
+                            ?: (vEl as? JsonObject)?.str("vid", "video_id", "id")
+                            ?: ""
+                        if (vid.isNotBlank() && vid != "null") {
+                            prebuilt.add(
+                                DramaEpisode(
+                                    index = idx + 1,
+                                    title = "第${idx + 1}集",
+                                    playTokenOrUrl = "$HONGGUO_LAZY_PREFIX$vid|$sid"
+                                )
+                            )
+                        }
+                    }
+                    if (prebuilt.isNotEmpty()) {
+                        episodeListCache["$PROVIDER_HONGGUO:$sid"] = prebuilt
+                    }
+                }
+
                 out.add(
                     DramaItem(
                         id = "$PROVIDER_HONGGUO:$sid",
@@ -823,25 +1785,26 @@ class ShortDramaEngine(
         val resp = httpClient.fetch(
             rawUrl = url,
             headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "User-Agent" to MOBILE_UA,
                 "Referer" to "$HONGGUO_WEB_URL/"
             )
         )
         if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
-        val root = compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
-            ?: return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
         val list = root.arr("searchList") ?: root.obj("data")?.arr("searchList") ?: return emptyList()
 
         val out = ArrayList<DramaItem>()
         for (el in list) {
             val node = el as? JsonObject ?: continue
             val videoData = node.obj("video_data") ?: node
-            val sid = videoData.str("series_id", "book_id", "id").ifBlank { node.str("id") }
-            val title = node.str("name", "title").ifBlank { videoData.str("series_name", "book_name") }
+            val sid = videoData.str("series_id_str", "series_id", "book_id", "id").ifBlank { node.str("id") }
+            val title = node.str("name", "title").ifBlank { videoData.str("series_name", "series_title", "book_name") }
                 .replace("<em>", "")
                 .replace("</em>", "")
             if (sid.isBlank() || !isGreenItem(title, "")) continue
-            val cover = node.str("cover", "thumb_url").ifBlank { videoData.str("cover", "thumb_url") }
+            val cover = node.str("cover", "thumb_url").ifBlank { videoData.str("series_cover", "cover", "thumb_url") }
             val epCnt = videoData.num("serial_count", "episode_cnt", "total")
             val subType = videoData.str("category", "sub_title")
             out.add(
@@ -855,7 +1818,7 @@ class ShortDramaEngine(
                     category = subType.ifBlank { "漫剧/短剧" },
                     episodeCount = epCnt,
                     remark = if (epCnt > 0) "共${epCnt}集" else "红果",
-                    intro = videoData.str("abstract", "intro")
+                    intro = videoData.str("series_intro", "abstract", "intro")
                 )
             )
         }
@@ -867,7 +1830,8 @@ class ShortDramaEngine(
         val resp = httpClient.fetch(
             rawUrl = url,
             headers = mapOf(
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                "User-Agent" to MOBILE_UA,
+                "Referer" to "$HONGGUO_WEB_URL/"
             )
         )
         if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
@@ -881,10 +1845,20 @@ class ShortDramaEngine(
             val detail = pageObj.obj("seriesDetail") ?: pageObj
             val vidList = detail.arr("vid_list") ?: detail.arr("episode_list") ?: continue
             for ((idx, vEl) in vidList.withIndex()) {
-                val vObj = vEl as? JsonObject ?: continue
-                val vid = vObj.str("vid", "video_id", "item_id", "id")
-                if (vid.isBlank()) continue
-                val epNum = vObj.num("index", "seq", "order").let { if (it > 0) it else idx + 1 }
+                val vid: String
+                val epNum: Int
+                when (vEl) {
+                    is JsonPrimitive -> {
+                        vid = vEl.content.trim()
+                        epNum = idx + 1
+                    }
+                    is JsonObject -> {
+                        vid = vEl.str("vid", "video_id", "item_id", "id")
+                        epNum = vEl.num("index", "seq", "order").let { if (it > 0) it else idx + 1 }
+                    }
+                    else -> continue
+                }
+                if (vid.isBlank() || vid == "null") continue
                 episodes.add(
                     DramaEpisode(
                         index = epNum,
@@ -1046,9 +2020,6 @@ class ShortDramaEngine(
         return bos.toByteArray()
     }
 
-    /**
-     * ByteDance AppLog ttEncrypt 标准封装（6字节头 0x74 0x63 0x05 0x10 0x00 0x00 + 32字节随机种子 + PBKDF2-HMAC-SHA1 AES-128-CBC）
-     */
     private fun ttEncrypt(plainBytes: ByteArray): ByteArray {
         val rand = ByteArray(32)
         SecureRandom().nextBytes(rand)
@@ -1081,7 +2052,7 @@ class ShortDramaEngine(
         return out
     }
 
-    /* ==================== 4. 星果 (星星短剧) 实现 ==================== */
+    /* ==================== 5. 星果 (星星短剧) 实现 ==================== */
 
     private suspend fun fetchXingguoCatalog(): List<DramaItem> {
         val url = "$XINGGUO_BASE_URL/novel-api/app/pageModel/getResourceById?resourceId=$XINGGUO_RESOURCE_ID"
@@ -1180,14 +2151,14 @@ class ShortDramaEngine(
 
     private fun interleaveLists(lists: List<List<DramaItem>>): List<DramaItem> {
         val out = ArrayList<DramaItem>()
-        val seenTitles = HashSet<String>()
+        val seenKeys = HashSet<String>()
         val maxLen = lists.maxOfOrNull { it.size } ?: 0
         for (i in 0 until maxLen) {
             for (list in lists) {
                 if (i < list.size) {
                     val item = list[i]
                     val dedupKey = "${item.providerId}|${item.sourceId}"
-                    if (seenTitles.add(dedupKey)) {
+                    if (seenKeys.add(dedupKey)) {
                         out.add(item)
                     }
                 }
