@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -21,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -119,8 +121,12 @@ fun SourceCategoryTwoTierBar(
                 }
             }
 
-            // 第二排：严格仅放「分类 / 分组」（与源彻底上下分行，绝不混排）
+            // 第二排：严格仅放「分类 / 分组」（与源彻底上下分行，绝不混排；切换源时自动滚回该源首个分类）
             if (categoryOptions.isNotEmpty()) {
+                val categoryRowState = rememberLazyListState()
+                LaunchedEffect(selectedSourceId) {
+                    runCatching { categoryRowState.scrollToItem(0) }
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                 Spacer(modifier = Modifier.height(4.dp))
@@ -142,6 +148,7 @@ fun SourceCategoryTwoTierBar(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     LazyRow(
+                        state = categoryRowState,
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         contentPadding = PaddingValues(end = 4.dp),

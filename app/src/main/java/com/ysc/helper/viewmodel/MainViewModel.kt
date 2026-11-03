@@ -55,6 +55,7 @@ import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ReadHubSubTab
 import com.ysc.helper.model.ReadableSourceOption
+import com.ysc.helper.model.SourceCategoryOption
 import com.ysc.helper.novel.NovelEngine
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
@@ -467,6 +468,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _comicSourceOptions = MutableStateFlow<List<ReadableSourceOption>>(comicReaderEngine.getAvailableSourceOptions())
     val comicSourceOptions: StateFlow<List<ReadableSourceOption>> = _comicSourceOptions.asStateFlow()
 
+    private val _comicCategoryOptions = MutableStateFlow<List<SourceCategoryOption>>(
+        comicReaderEngine.getCategoriesForProvider(ComicReaderEngine.PROVIDER_ALL)
+    )
+    val comicCategoryOptions: StateFlow<List<SourceCategoryOption>> = _comicCategoryOptions.asStateFlow()
+
     private val _selectedComicMultiSourceIds = MutableStateFlow<Set<String>>(emptySet())
     val selectedComicMultiSourceIds: StateFlow<Set<String>> = _selectedComicMultiSourceIds.asStateFlow()
 
@@ -506,6 +512,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _novelSourceOptions = MutableStateFlow<List<ReadableSourceOption>>(novelEngine.getAvailableSourceOptions())
     val novelSourceOptions: StateFlow<List<ReadableSourceOption>> = _novelSourceOptions.asStateFlow()
+
+    private val _novelCategoryOptions = MutableStateFlow<List<SourceCategoryOption>>(
+        novelEngine.getCategoriesForProvider(NovelEngine.PROVIDER_ALL)
+    )
+    val novelCategoryOptions: StateFlow<List<SourceCategoryOption>> = _novelCategoryOptions.asStateFlow()
 
     private val _selectedNovelMultiSourceIds = MutableStateFlow<Set<String>>(emptySet())
     val selectedNovelMultiSourceIds: StateFlow<Set<String>> = _selectedNovelMultiSourceIds.asStateFlow()
@@ -646,6 +657,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _comicSnapshot.value = restoredComic
                 comicReaderEngine.registerScannedSources(restoredComic.items)
                 _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
                 appendLog("漫画源", "自动恢复上次漫画源快照并挂载至书漫阁（可用 ${restoredComic.availableCount} 源）")
             }
 
@@ -654,6 +666,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _novelScanSnapshot.value = restoredNovel
                 novelEngine.registerScannedSources(restoredNovel.items)
                 _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
                 appendLog("小说源", "自动恢复上次小说源快照并挂载至书漫阁（可用 ${restoredNovel.availableCount} 源，含🔞成人专组）")
             }
 
@@ -1125,6 +1138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _comicSnapshot.value = snap
                 comicReaderEngine.registerScannedSources(snap.items)
                 _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
                 runCatching { repository.saveComicSnapshot(snap, cancelled = false) }
                 val yiciOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.YICIYUAN }
                 val legOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.LEGADO }
@@ -1186,6 +1200,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _novelScanSnapshot.value = snap
                 novelEngine.registerScannedSources(snap.items)
                 _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
                 runCatching { repository.saveNovelSnapshot(snap, cancelled = false) }
                 val adultCnt = snap.items.count { it.available && it.isAdultGroup }
                 appendLog("小说源", "检测完成并归档历史：可用书源 ${snap.availableCount}/${snap.items.size} 条（含🔞成人专组 $adultCnt 条），已同步至书漫阁")
@@ -1370,21 +1385,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectComicReaderProvider(provider: String) {
         _comicReaderProvider.value = provider
-        if (_comicReaderKeyword.value.isNotBlank()) submitComicReaderSearch()
-        else selectComicReaderCategory(_comicReaderCategory.value)
+        val nextCats = comicReaderEngine.getCategoriesForProvider(provider)
+        _comicCategoryOptions.value = nextCats
+        if (_comicReaderKeyword.value.isNotBlank()) {
+            submitComicReaderSearch()
+        } else {
+            val curCat = _comicReaderCategory.value
+            val validCat = if (nextCats.any { it.id == curCat }) curCat else nextCats.firstOrNull()?.id ?: ComicReaderEngine.CAT_HOT
+            selectComicReaderCategory(validCat)
+        }
     }
 
     fun applyComicMultiSources(selectedIds: Set<String>, searchAll: Boolean) {
         _selectedComicMultiSourceIds.value = selectedIds
-        _comicReaderProvider.value = if (searchAll) {
+        val nextProvider = if (searchAll) {
             ComicReaderEngine.PROVIDER_ALL
         } else {
             ComicReaderEngine.PROVIDER_CUSTOM_MULTI
         }
+        _comicReaderProvider.value = nextProvider
+        val nextCats = comicReaderEngine.getCategoriesForProvider(nextProvider)
+        _comicCategoryOptions.value = nextCats
         if (_comicReaderKeyword.value.isNotBlank()) {
             submitComicReaderSearch()
         } else {
-            selectComicReaderCategory(_comicReaderCategory.value)
+            val curCat = _comicReaderCategory.value
+            val validCat = if (nextCats.any { it.id == curCat }) curCat else nextCats.firstOrNull()?.id ?: ComicReaderEngine.CAT_HOT
+            selectComicReaderCategory(validCat)
         }
     }
 
@@ -1585,21 +1612,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectNovelProviderFilter(provider: String) {
         _novelProviderFilter.value = provider
-        if (_novelSearchKeyword.value.isNotBlank()) submitNovelSearch()
-        else selectNovelCategory(_novelCategory.value)
+        val nextCats = novelEngine.getCategoriesForProvider(provider)
+        _novelCategoryOptions.value = nextCats
+        if (_novelSearchKeyword.value.isNotBlank()) {
+            submitNovelSearch()
+        } else {
+            val curCat = _novelCategory.value
+            val keepSpecial = curCat == "__offline_novels__"
+            val validCat = when {
+                keepSpecial -> curCat
+                nextCats.any { it.id == curCat } -> curCat
+                else -> nextCats.firstOrNull()?.id ?: "玄幻修仙"
+            }
+            selectNovelCategory(validCat)
+        }
     }
 
     fun applyNovelMultiSources(selectedIds: Set<String>, searchAll: Boolean) {
         _selectedNovelMultiSourceIds.value = selectedIds
-        _novelProviderFilter.value = if (searchAll) {
+        val nextProvider = if (searchAll) {
             NovelEngine.PROVIDER_ALL
         } else {
             NovelEngine.PROVIDER_CUSTOM_MULTI
         }
+        _novelProviderFilter.value = nextProvider
+        val nextCats = novelEngine.getCategoriesForProvider(nextProvider)
+        _novelCategoryOptions.value = nextCats
         if (_novelSearchKeyword.value.isNotBlank()) {
             submitNovelSearch()
         } else {
-            selectNovelCategory(_novelCategory.value)
+            val curCat = _novelCategory.value
+            val validCat = if (nextCats.any { it.id == curCat } || curCat == "__offline_novels__") {
+                curCat
+            } else {
+                nextCats.firstOrNull()?.id ?: "玄幻修仙"
+            }
+            selectNovelCategory(validCat)
         }
     }
 
@@ -2764,7 +2812,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     author = item.subtitle,
                     coverUrl = item.coverUrl,
                     coverReferer = item.coverReferer,
-                    tags = item.extraTag
+                    tags = item.extraTag,
+                    detailUrl = if (item.sourceId.startsWith("http", ignoreCase = true)) item.sourceId else ""
                 )
                 openComicToc(comic)
             }
@@ -2852,6 +2901,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _comicSnapshot.value = snap
                     comicReaderEngine.registerScannedSources(snap.items)
                     _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                    _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
                     _activeTab.value = AppTab.SOURCE_HUB
                     _sourceHubSubTab.value = SourceHubSubTab.COMIC
                     emitToast("已恢复漫画源快照（可用 ${snap.availableCount} 源，已同步至书漫阁）")
@@ -2865,6 +2915,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _novelScanSnapshot.value = snap
                     novelEngine.registerScannedSources(snap.items)
                     _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                    _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
                     _activeTab.value = AppTab.SOURCE_HUB
                     _sourceHubSubTab.value = SourceHubSubTab.NOVEL
                     emitToast("已恢复小说源快照（可用 ${snap.availableCount} 源，已同步至书漫阁）")

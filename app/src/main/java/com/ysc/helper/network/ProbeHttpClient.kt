@@ -160,10 +160,15 @@ class ProbeHttpClient(
 
         for ((k, v) in headers) {
             val safeName = sanitizeHeaderName(k)
+            if (safeName.isBlank()) continue
             val safeVal = sanitizeHeaderValue(v)
-            if (safeName.isNotBlank() && safeVal.isNotBlank()) {
-                reqBuilder.header(safeName, safeVal)
+            // 允许显式传入空值 Header（如七猫签名必需携带 `AUTHORIZATION: ` 与 `qm-params: `，丢弃会导致 HTTP 401）
+            if (safeVal.isEmpty() &&
+                (safeName.equals("User-Agent", ignoreCase = true) || safeName.equals("Accept", ignoreCase = true))
+            ) {
+                continue
             }
+            reqBuilder.header(safeName, safeVal)
         }
 
         if (method.equals("POST", ignoreCase = true)) {

@@ -736,6 +736,17 @@ data class ReadableSourceOption(
     val latencyMs: Long = 0L
 )
 
+/**
+ * V5.1.1 按源动态解析的专属分类项（上排选源，下排展示该源自身定义的分类/榜单或搜索回退分组）
+ */
+data class SourceCategoryOption(
+    val id: String,
+    val label: String,
+    val urlTemplate: String = "",
+    val isSearchFallback: Boolean = false,
+    val isAccent: Boolean = false
+)
+
 @Serializable
 data class NovelBookItem(
     val id: String,

@@ -7,6 +7,7 @@ import com.ysc.helper.model.ComicChapterItem
 import com.ysc.helper.model.ComicPageSet
 import com.ysc.helper.model.ComicSourceItem
 import com.ysc.helper.model.ReadableSourceOption
+import com.ysc.helper.model.SourceCategoryOption
 import com.ysc.helper.network.ProbeHttpClient
 import com.ysc.helper.parser.DynamicSourceRuleEngine
 import kotlinx.coroutines.async
@@ -51,6 +52,7 @@ class ComicReaderEngine(
         private const val BAOZI_CDN = "https://s2.baozimh.com"
         private val BAOZI_HOSTS = listOf(
             "cn.webmota.com",
+            "cn.twbzmg.com",
             "www.bzmgcn.com",
             "cn.kukuc.co",
             "cn.baozimhcn.com"
@@ -61,6 +63,60 @@ class ComicReaderEngine(
             "static-tw.baozimh",
             "static.baozimh.com",
             "xgcartoon.com"
+        )
+
+        private val GLOBAL_COMIC_CATEGORIES = listOf(
+            SourceCategoryOption(CAT_HOT, CAT_HOT),
+            SourceCategoryOption(CAT_LATEST, CAT_LATEST),
+            SourceCategoryOption(CAT_CN, CAT_CN),
+            SourceCategoryOption(CAT_JP, CAT_JP),
+            SourceCategoryOption("玄幻修真", "玄幻修真"),
+            SourceCategoryOption("恋爱古风", "恋爱古风"),
+            SourceCategoryOption("热血冒险", "热血冒险"),
+            SourceCategoryOption("已完结", "已完结")
+        )
+
+        private val MKZHAN_NATIVE_CATEGORIES = listOf(
+            SourceCategoryOption("mkz:order=1", "热门人气", "order=1"),
+            SourceCategoryOption("mkz:order=2", "最近更新", "order=2"),
+            SourceCategoryOption("mkz:is_free=1", "免费精选", "is_free=1"),
+            SourceCategoryOption("mkz:finish=1", "连载中", "finish=1"),
+            SourceCategoryOption("mkz:finish=2", "已完结", "finish=2"),
+            SourceCategoryOption("mkz:theme_id=2", "修真", "theme_id=2"),
+            SourceCategoryOption("mkz:theme_id=12", "玄幻", "theme_id=12"),
+            SourceCategoryOption("mkz:theme_id=8", "热血", "theme_id=8"),
+            SourceCategoryOption("mkz:theme_id=3", "恋爱", "theme_id=3"),
+            SourceCategoryOption("mkz:theme_id=1", "霸总", "theme_id=1"),
+            SourceCategoryOption("mkz:theme_id=19", "古风", "theme_id=19"),
+            SourceCategoryOption("mkz:theme_id=20", "穿越", "theme_id=20"),
+            SourceCategoryOption("mkz:theme_id=5", "冒险", "theme_id=5"),
+            SourceCategoryOption("mkz:theme_id=6", "搞笑", "theme_id=6"),
+            SourceCategoryOption("mkz:theme_id=4", "校园", "theme_id=4"),
+            SourceCategoryOption("mkz:theme_id=13", "悬疑", "theme_id=13"),
+            SourceCategoryOption("mkz:theme_id=17", "科幻", "theme_id=17")
+        )
+
+        private val BAOZI_NATIVE_CATEGORIES = listOf(
+            SourceCategoryOption("bz:type=all&region=all&state=all", "全部热门", "type=all&region=all&state=all"),
+            SourceCategoryOption("bz:type=all&region=cn&state=all", "国漫", "type=all&region=cn&state=all"),
+            SourceCategoryOption("bz:type=all&region=jp&state=all", "日本", "type=all&region=jp&state=all"),
+            SourceCategoryOption("bz:type=all&region=kr&state=all", "韩国", "type=all&region=kr&state=all"),
+            SourceCategoryOption("bz:type=all&region=en&state=all", "欧美", "type=all&region=en&state=all"),
+            SourceCategoryOption("bz:type=all&region=all&state=serial", "连载中", "type=all&region=all&state=serial"),
+            SourceCategoryOption("bz:type=all&region=all&state=pub", "已完结", "type=all&region=all&state=pub"),
+            SourceCategoryOption("bz:type=lianai&region=all&state=all", "恋爱", "type=lianai&region=all&state=all"),
+            SourceCategoryOption("bz:type=gufeng&region=all&state=all", "古风", "type=gufeng&region=all&state=all"),
+            SourceCategoryOption("bz:type=xuanhuan&region=all&state=all", "玄幻", "type=xuanhuan&region=all&state=all"),
+            SourceCategoryOption("bz:type=qihuan&region=all&state=all", "奇幻", "type=qihuan&region=all&state=all"),
+            SourceCategoryOption("bz:type=chuanyue&region=all&state=all", "穿越", "type=chuanyue&region=all&state=all"),
+            SourceCategoryOption("bz:type=rexie&region=all&state=all", "热血", "type=rexie&region=all&state=all"),
+            SourceCategoryOption("bz:type=mouxian&region=all&state=all", "冒险", "type=mouxian&region=all&state=all"),
+            SourceCategoryOption("bz:type=danuzhu&region=all&state=all", "大女主", "type=danuzhu&region=all&state=all"),
+            SourceCategoryOption("bz:type=dushi&region=all&state=all", "都市", "type=dushi&region=all&state=all"),
+            SourceCategoryOption("bz:type=yineng&region=all&state=all", "异能", "type=yineng&region=all&state=all"),
+            SourceCategoryOption("bz:type=xuanyi&region=all&state=all", "悬疑", "type=xuanyi&region=all&state=all"),
+            SourceCategoryOption("bz:type=kehuan&region=all&state=all", "科幻", "type=kehuan&region=all&state=all"),
+            SourceCategoryOption("bz:type=gaoxiao&region=all&state=all", "搞笑", "type=gaoxiao&region=all&state=all")
         )
 
         const val DESKTOP_UA =
@@ -148,6 +204,18 @@ class ComicReaderEngine(
         return out
     }
 
+    fun getCategoriesForProvider(providerFilter: String): List<SourceCategoryOption> {
+        return when {
+            providerFilter == PROVIDER_MKZHAN -> MKZHAN_NATIVE_CATEGORIES
+            providerFilter == PROVIDER_BAOZI -> BAOZI_NATIVE_CATEGORIES
+            DynamicSourceRuleEngine.isDynamicComicProvider(providerFilter) -> {
+                val dyn = dynamicSourcesMap[providerFilter]
+                if (dyn != null) DynamicSourceRuleEngine.getComicSourceCategories(dyn) else GLOBAL_COMIC_CATEGORIES
+            }
+            else -> GLOBAL_COMIC_CATEGORIES
+        }
+    }
+
     suspend fun browseComics(
         category: String = CAT_HOT,
         providerFilter: String = PROVIDER_ALL,
@@ -174,16 +242,12 @@ class ComicReaderEngine(
                 sem.withPermit {
                     when (pid) {
                         PROVIDER_MKZHAN -> {
-                            val order = if (category == CAT_LATEST) "2" else "1"
-                            runCatching { fetchMkzRecommend(order = order, page = page) }.getOrDefault(emptyList())
+                            val mkzQuery = resolveMkzQueryForCategory(category)
+                            runCatching { fetchMkzFilter(filterQuery = mkzQuery, page = page) }.getOrDefault(emptyList())
                         }
                         PROVIDER_BAOZI -> {
-                            val region = when (category) {
-                                CAT_JP -> "jp"
-                                CAT_CN -> "cn"
-                                else -> "all"
-                            }
-                            runCatching { fetchBaoziRecommend(region = region, page = page) }.getOrDefault(emptyList())
+                            val bzQuery = resolveBaoziQueryForCategory(category)
+                            runCatching { fetchBaoziFilter(filterQuery = bzQuery, page = page) }.getOrDefault(emptyList())
                         }
                         else -> {
                             val dyn = dynamicSourcesMap[pid]
@@ -195,6 +259,35 @@ class ComicReaderEngine(
             }
         }
         interleaveComics(tasks.awaitAll())
+    }
+
+    private fun resolveMkzQueryForCategory(category: String): String {
+        MKZHAN_NATIVE_CATEGORIES.firstOrNull { it.id == category || it.label == category }?.let {
+            return it.urlTemplate
+        }
+        return when {
+            category.contains("更新") -> "order=2"
+            category.contains("玄幻") || category.contains("修真") -> "theme_id=2"
+            category.contains("恋爱") || category.contains("古风") -> "theme_id=3"
+            category.contains("热血") || category.contains("冒险") -> "theme_id=8"
+            category.contains("完结") -> "finish=2"
+            else -> "order=1"
+        }
+    }
+
+    private fun resolveBaoziQueryForCategory(category: String): String {
+        BAOZI_NATIVE_CATEGORIES.firstOrNull { it.id == category || it.label == category }?.let {
+            return it.urlTemplate
+        }
+        return when {
+            category == CAT_JP || category.contains("日") -> "type=all&region=jp&state=all"
+            category == CAT_CN || category.contains("国") -> "type=all&region=cn&state=all"
+            category.contains("玄幻") || category.contains("修真") -> "type=xuanhuan&region=all&state=all"
+            category.contains("恋爱") || category.contains("古风") -> "type=lianai&region=all&state=all"
+            category.contains("热血") || category.contains("冒险") -> "type=rexie&region=all&state=all"
+            category.contains("完结") -> "type=all&region=all&state=pub"
+            else -> "type=all&region=all&state=all"
+        }
     }
 
     suspend fun searchComics(
@@ -345,8 +438,9 @@ class ComicReaderEngine(
 
     /* ==================== 1. 漫客栈 (mkzcdn.com) 实现 ==================== */
 
-    private suspend fun fetchMkzRecommend(order: String, page: Int): List<ComicBookItem> {
-        val url = "$MKZ_BASE_URL/search/filter/?order=$order&page_num=$page&page_size=20"
+    private suspend fun fetchMkzFilter(filterQuery: String, page: Int): List<ComicBookItem> {
+        val qs = filterQuery.trimStart('?', '&').ifBlank { "order=1" }
+        val url = "$MKZ_BASE_URL/search/filter/?$qs&page_num=$page&page_size=20"
         val resp = httpClient.fetch(
             rawUrl = url,
             connectTimeoutMs = 4500L,
@@ -380,6 +474,8 @@ class ComicReaderEngine(
             val cid = obj.str("comic_id")
             val title = obj.str("title")
             if (cid.isBlank() || title.isBlank() || isAdultTitle(title)) continue
+            val rawCover = obj.str("cover").replace("\\/", "/")
+                .replace("http://oss.mkzcdn.com/", "https://oss.mkzcdn.com/")
             out.add(
                 ComicBookItem(
                     id = "$PROVIDER_MKZHAN:$cid",
@@ -388,7 +484,7 @@ class ComicReaderEngine(
                     sourceComicId = cid,
                     title = title,
                     author = obj.str("author_title"),
-                    coverUrl = obj.str("cover").replace("\\/", "/"),
+                    coverUrl = rawCover,
                     coverReferer = "https://www.mkzhan.com/",
                     tags = obj.str("theme_title").ifBlank { "国漫高清" },
                     intro = obj.str("feature").ifBlank { obj.str("content") }
@@ -445,7 +541,10 @@ class ComicReaderEngine(
             ?: return ComicPageSet(emptyList())
         val urls = arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            obj.str("image").replace("\\/", "/").takeIf { it.startsWith("http", ignoreCase = true) }
+            obj.str("image")
+                .replace("\\/", "/")
+                .replace("http://oss.mkzcdn.com/", "https://oss.mkzcdn.com/")
+                .takeIf { it.startsWith("http", ignoreCase = true) }
         }
         return ComicPageSet(
             imageUrls = urls,
@@ -485,8 +584,9 @@ class ComicReaderEngine(
         return null
     }
 
-    private suspend fun fetchBaoziRecommend(region: String, page: Int): List<ComicBookItem> {
-        val path = "api/bzmhq/amp_comic_list?type=all&region=$region&state=all&filter=*&page=$page&limit=24&language=cn&__amp_source_origin={ORIGIN}"
+    private suspend fun fetchBaoziFilter(filterQuery: String, page: Int): List<ComicBookItem> {
+        val qs = filterQuery.trimStart('?', '&').ifBlank { "type=all&region=all&state=all" }
+        val path = "api/bzmhq/amp_comic_list?$qs&filter=*&page=$page&limit=24&language=cn&__amp_source_origin={ORIGIN}"
         val (host, body) = fetchFromBaoziMirrors(path) ?: return emptyList()
         val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return emptyList()
         val items = root["items"] as? JsonArray ?: return emptyList()

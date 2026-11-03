@@ -13,6 +13,7 @@ import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ReadableSourceOption
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
+import com.ysc.helper.model.SourceCategoryOption
 import com.ysc.helper.network.ProbeHttpClient
 import com.ysc.helper.parser.DynamicSourceRuleEngine
 import com.ysc.helper.security.UrlSecurityValidator
@@ -454,6 +455,39 @@ class NovelEngine(
 
     /* ==================== Part B：内置双引擎 + 已扫描开源阅读书源 全源/自选多源搜书、目录与正文阅读 ==================== */
 
+    fun getCategoriesForProvider(providerFilter: String): List<SourceCategoryOption> {
+        return when {
+            providerFilter == PROVIDER_QIMAO -> listOf(
+                SourceCategoryOption("qm:剑道", "大热仙侠", "剑道"),
+                SourceCategoryOption("qm:玄幻", "玄幻奇幻", "玄幻"),
+                SourceCategoryOption("qm:修仙", "长生修仙", "修仙"),
+                SourceCategoryOption("qm:都市", "都市神豪", "都市"),
+                SourceCategoryOption("qm:历史", "历史争霸", "历史"),
+                SourceCategoryOption("qm:星际", "科幻末世", "星际"),
+                SourceCategoryOption("qm:诡秘", "悬疑诡秘", "诡秘"),
+                SourceCategoryOption("qm:锦绣", "古代言情", "锦绣"),
+                SourceCategoryOption("qm:豪门", "现代言情", "豪门"),
+                SourceCategoryOption("qm:无敌", "完本爽文", "无敌")
+            )
+            providerFilter == PROVIDER_KUWO -> listOf(
+                SourceCategoryOption("kw:斗破", "热搜榜单", "斗破"),
+                SourceCategoryOption("kw:玄幻", "玄幻魔法", "玄幻"),
+                SourceCategoryOption("kw:修真", "武侠修真", "修真"),
+                SourceCategoryOption("kw:都市", "都市生活", "都市"),
+                SourceCategoryOption("kw:历史", "历史军事", "历史"),
+                SourceCategoryOption("kw:网游", "网游竞技", "网游"),
+                SourceCategoryOption("kw:科幻", "科幻灵异", "科幻"),
+                SourceCategoryOption("kw:言情", "女生言情", "言情")
+            )
+            DynamicSourceRuleEngine.isDynamicNovelProvider(providerFilter) -> {
+                val dyn = dynamicSourcesMap[providerFilter]
+                if (dyn != null) DynamicSourceRuleEngine.getNovelSourceCategories(dyn)
+                else CATEGORIES.filter { it != ADULT_GROUP_LABEL }.map { SourceCategoryOption(it, it) }
+            }
+            else -> CATEGORIES.filter { it != ADULT_GROUP_LABEL }.map { SourceCategoryOption(it, it) }
+        }
+    }
+
     suspend fun browseNovels(
         category: String = "玄幻修仙",
         providerFilter: String = PROVIDER_ALL,
@@ -471,7 +505,12 @@ class NovelEngine(
                 DynamicSourceRuleEngine.browseNovels(dyn, category, httpClient)
             }.getOrDefault(emptyList())
         }
-        val seedKeyword = when (category) {
+        val nativeMatched = getCategoriesForProvider(providerFilter)
+            .firstOrNull { it.id == category || it.label == category }
+            ?.urlTemplate
+            ?.takeIf { it.isNotBlank() }
+
+        val seedKeyword = nativeMatched ?: when (category) {
             "玄幻修仙" -> "修仙"
             "都市生活" -> "都市"
             "历史军事" -> "历史"
@@ -479,7 +518,7 @@ class NovelEngine(
             "古代言情" -> "锦绣"
             "完本经典" -> "剑道"
             ADULT_GROUP_LABEL -> "豪门"
-            else -> "玄幻"
+            else -> category.take(2).ifBlank { "玄幻" }
         }
         return searchNovels(seedKeyword, providerFilter, selectedProviderIds)
     }
@@ -973,7 +1012,8 @@ class NovelEngine(
                     author = obj.str("author_name"),
                     coverUrl = obj.str("cover_url"),
                     category = if (adultFlag) ADULT_GROUP_LABEL else obj.str("category_name").ifBlank { "全本畅读" },
-                    wordCountText = obj.str("words").toLongOrNull()?.let { "${it / 10000}万字" }.orEmpty(),
+                    wordCountText = obj.str("all_words").ifBlank { obj.str("words") }
+                        .toLongOrNull()?.let { "${it / 10000}万字" }.orEmpty(),
                     intro = obj.str("intro"),
                     isAdult = adultFlag
                 )
@@ -982,30 +1022,72 @@ class NovelEngine(
         return out
     }
 
-    private suspend fun fetchKuwoChapters(bookId: String): List<NovelChapterItem> {
-        val resp = httpClient.fetch(
-            rawUrl = "$KUWO_NOVEL_BASE/$bookId/chapters?paging=0",
-            connectTimeoutMs = 5000L,
-            readTimeoutMs = 8500L,
-            headers = mapOf("User-Agent" to KUWO_UA, "Accept" to "*/*"),
-            maxResponseBytes = 10 * 1024 * 1024
-        )
-        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
-        val root = runCatching {
-            json.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
-        }.getOrNull() ?: return emptyList()
-        val arr = root["data"] as? JsonArray ?: return emptyList()
-        return arr.mapIndexedNotNull { idx, el ->
-            val obj = el as? JsonObject ?: return@mapIndexedNotNull null
-            val cid = obj.str("chapter_id")
-            val cTitle = obj.str("chapter_title")
-            if (cid.isBlank()) null
-            else NovelChapterItem(
-                index = idx,
-                chapterId = cid,
-                title = cTitle.ifBlank { "第${idx + 1}章" }
+    private suspend fun fetchKuwoChapters(bookId: String): List<NovelChapterItem> = coroutineScope {
+        val pageSize = 500
+        val headers = mapOf("User-Agent" to KUWO_UA, "Accept" to "*/*")
+
+        suspend fun fetchPage(pi: Int): Pair<List<Pair<String, String>>, Int> {
+            val resp = httpClient.fetch(
+                rawUrl = "$KUWO_NOVEL_BASE/$bookId/chapters?pi=$pi&ps=$pageSize",
+                connectTimeoutMs = 5000L,
+                readTimeoutMs = 8000L,
+                headers = headers,
+                maxResponseBytes = 4 * 1024 * 1024
+            )
+            if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList<Pair<String, String>>() to 0
+            val root = runCatching {
+                json.parseToJsonElement(String(resp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+            }.getOrNull() ?: return emptyList<Pair<String, String>>() to 0
+            val totalCount = (root["paging"] as? JsonObject)?.str("count")?.toIntOrNull() ?: 0
+            val arr = root["data"] as? JsonArray ?: return emptyList<Pair<String, String>>() to totalCount
+            val items = arr.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val cid = obj.str("chapter_id")
+                val cTitle = obj.str("chapter_title")
+                if (cid.isBlank()) null else cid to cTitle
+            }
+            return items to totalCount
+        }
+
+        val (firstPageItems, totalCount) = fetchPage(1)
+        if (firstPageItems.isEmpty()) return@coroutineScope emptyList()
+
+        val allRaw = ArrayList<Pair<String, String>>(totalCount.coerceAtLeast(firstPageItems.size))
+        allRaw.addAll(firstPageItems)
+
+        val totalPages = if (totalCount > firstPageItems.size) {
+            ((totalCount + pageSize - 1) / pageSize).coerceAtMost(12)
+        } else {
+            1
+        }
+        if (totalPages > 1) {
+            val sem = Semaphore(4)
+            val restPages = (2..totalPages).map { pi ->
+                async(threadPoolManager.probeIoDispatcher) {
+                    sem.withPermit {
+                        pi to fetchPage(pi).first
+                    }
+                }
+            }.awaitAll().sortedBy { it.first }
+            for ((_, pItems) in restPages) {
+                allRaw.addAll(pItems)
+            }
+        }
+
+        val seen = HashSet<String>(allRaw.size)
+        val deduped = ArrayList<NovelChapterItem>(allRaw.size)
+        for ((cid, cTitle) in allRaw) {
+            if (!seen.add(cid)) continue
+            val idx = deduped.size
+            deduped.add(
+                NovelChapterItem(
+                    index = idx,
+                    chapterId = cid,
+                    title = cTitle.ifBlank { "第${idx + 1}章" }
+                )
             )
         }
+        deduped
     }
 
     private suspend fun fetchKuwoChapterContent(bookId: String, chapterId: String): String {

@@ -14,8 +14,8 @@ android {
         applicationId = "com.ysc.helper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 510
-        versionName = "5.1.0-native"
+        versionCode = 511
+        versionName = "5.1.1-native"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

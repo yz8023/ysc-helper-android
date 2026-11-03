@@ -77,6 +77,7 @@ import com.ysc.helper.model.NovelDownloadProgress
 import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ReadHubSubTab
 import com.ysc.helper.model.ReadableSourceOption
+import com.ysc.helper.model.SourceCategoryOption
 import com.ysc.helper.novel.NovelEngine
 import com.ysc.helper.ui.components.AsyncRefererImage
 import com.ysc.helper.ui.components.MultiSourcePickerDialog
@@ -108,6 +109,7 @@ fun ReadHubScreen(
     // 漫画阅读模块 + 已扫描漫画源 + 多源搜索
     comicBooks: List<ComicBookItem>,
     comicSourceOptions: List<ReadableSourceOption>,
+    comicCategoryOptions: List<SourceCategoryOption>,
     selectedComicMultiSourceIds: Set<String>,
     comicMultiSearchStatus: String,
     comicCategory: String,
@@ -130,6 +132,7 @@ fun ReadHubScreen(
     // 小说阅读、扫描书源多源搜书、整本下载与广告/涉黄网址检测模块
     novelBooks: List<NovelBookItem>,
     novelSourceOptions: List<ReadableSourceOption>,
+    novelCategoryOptions: List<SourceCategoryOption>,
     selectedNovelMultiSourceIds: Set<String>,
     novelMultiSearchStatus: String,
     novelCategory: String,
@@ -201,6 +204,7 @@ fun ReadHubScreen(
                 ReadHubSubTab.COMIC_READER -> ComicBrowseAndSearchPanel(
                     books = comicBooks,
                     sourceOptions = comicSourceOptions,
+                    categoryOptions = comicCategoryOptions,
                     selectedMultiIds = selectedComicMultiSourceIds,
                     multiSearchStatus = comicMultiSearchStatus,
                     selectedCategory = comicCategory,
@@ -221,6 +225,7 @@ fun ReadHubScreen(
                 ReadHubSubTab.NOVEL_READER -> NovelBrowseAndDownloadPanel(
                     books = novelBooks,
                     sourceOptions = novelSourceOptions,
+                    categoryOptions = novelCategoryOptions,
                     selectedMultiIds = selectedNovelMultiSourceIds,
                     multiSearchStatus = novelMultiSearchStatus,
                     selectedCategory = novelCategory,
@@ -406,6 +411,7 @@ fun ReadHubScreen(
 private fun ComicBrowseAndSearchPanel(
     books: List<ComicBookItem>,
     sourceOptions: List<ReadableSourceOption>,
+    categoryOptions: List<SourceCategoryOption>,
     selectedMultiIds: Set<String>,
     multiSearchStatus: String,
     selectedCategory: String,
@@ -432,18 +438,22 @@ private fun ComicBrowseAndSearchPanel(
                     isAccent = selectedMultiIds.isNotEmpty()
                 )
             )
-            sourceOptions.take(60).forEach { opt ->
+            sourceOptions.take(200).forEach { opt ->
                 add(TierOptionItem(opt.providerId, opt.name))
             }
         }
     }
-    val tierCategories = remember {
-        listOf(
-            TierOptionItem(ComicReaderEngine.CAT_HOT, ComicReaderEngine.CAT_HOT),
-            TierOptionItem(ComicReaderEngine.CAT_LATEST, ComicReaderEngine.CAT_LATEST),
-            TierOptionItem(ComicReaderEngine.CAT_CN, ComicReaderEngine.CAT_CN),
-            TierOptionItem(ComicReaderEngine.CAT_JP, ComicReaderEngine.CAT_JP)
-        )
+    val tierCategories = remember(categoryOptions) {
+        if (categoryOptions.isNotEmpty()) {
+            categoryOptions.map { TierOptionItem(it.id, it.label, isAccent = it.isAccent) }
+        } else {
+            listOf(
+                TierOptionItem(ComicReaderEngine.CAT_HOT, ComicReaderEngine.CAT_HOT),
+                TierOptionItem(ComicReaderEngine.CAT_LATEST, ComicReaderEngine.CAT_LATEST),
+                TierOptionItem(ComicReaderEngine.CAT_CN, ComicReaderEngine.CAT_CN),
+                TierOptionItem(ComicReaderEngine.CAT_JP, ComicReaderEngine.CAT_JP)
+            )
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
@@ -626,6 +636,7 @@ private fun ComicBrowseAndSearchPanel(
 private fun NovelBrowseAndDownloadPanel(
     books: List<NovelBookItem>,
     sourceOptions: List<ReadableSourceOption>,
+    categoryOptions: List<SourceCategoryOption>,
     selectedMultiIds: Set<String>,
     multiSearchStatus: String,
     selectedCategory: String,
@@ -669,17 +680,23 @@ private fun NovelBrowseAndDownloadPanel(
                     isAccent = selectedMultiIds.isNotEmpty()
                 )
             )
-            sourceVisibleOptions.take(80).forEach { opt ->
+            sourceVisibleOptions.take(250).forEach { opt ->
                 val label = if (opt.isAdult) "🔞${opt.name}" else opt.name
                 add(TierOptionItem(opt.providerId, label, isAccent = opt.isAdult))
             }
         }
     }
 
-    val tierCategories = remember(offlineRecords.size, adultSources.size) {
+    val tierCategories = remember(categoryOptions, offlineRecords.size, adultSources.size) {
         buildList {
-            NovelEngine.CATEGORIES.filter { it != NovelEngine.ADULT_GROUP_LABEL }.forEach { cat ->
-                add(TierOptionItem(cat, cat))
+            if (categoryOptions.isNotEmpty()) {
+                categoryOptions.forEach { catOpt ->
+                    add(TierOptionItem(catOpt.id, catOpt.label, isAccent = catOpt.isAccent))
+                }
+            } else {
+                NovelEngine.CATEGORIES.filter { it != NovelEngine.ADULT_GROUP_LABEL }.forEach { cat ->
+                    add(TierOptionItem(cat, cat))
+                }
             }
             add(
                 TierOptionItem(

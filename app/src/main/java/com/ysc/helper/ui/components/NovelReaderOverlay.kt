@@ -71,13 +71,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -112,85 +120,193 @@ internal data class NovelPaginatedPage(
     val endCharOffset: Int
 )
 
-internal fun paginateNovelChapterText(
-    rawContent: String,
-    maxCharsPerPage: Int,
-    maxLinesPerPage: Int = 18,
-    approxCharsPerLine: Int = 22
-): List<NovelPaginatedPage> {
-    if (rawContent.isBlank()) {
-        return listOf(NovelPaginatedPage(0, "", 0, 0))
+/**
+ * 规整化后的章节排版文本（段首两全角空格、段落间单换行紧凑排版，避免双空行浪费下半屏空间）
+ * 同时维护展示字符下标 -> 原始正文字符下标的 O(1) 精确映射表。
+ */
+internal class NormalizedNovelChapter(
+    val displayBody: String,
+    val displayToRawOffset: IntArray
+) {
+    fun rawOffsetAt(displayIndex: Int): Int {
+        if (displayToRawOffset.isEmpty()) return 0
+        return displayToRawOffset[displayIndex.coerceIn(0, displayToRawOffset.lastIndex)]
     }
-    val safeMaxChars = maxCharsPerPage.coerceIn(140, 2200)
-    val safeMaxLines = maxLinesPerPage.coerceIn(8, 42)
-    val safeLineWidth = approxCharsPerLine.coerceIn(12, 48)
+}
 
-    val pages = ArrayList<NovelPaginatedPage>()
-    val buf = StringBuilder()
-    var pageStartOffset = 0
-    var usedLines = 0
+internal fun normalizeNovelChapterForPagination(rawContent: String): NormalizedNovelChapter {
+    if (rawContent.isBlank()) {
+        return NormalizedNovelChapter("", intArrayOf(0))
+    }
+    val sb = StringBuilder(rawContent.length + 64)
+    var mapArr = IntArray(rawContent.length + 128)
+    var mapSize = 0
+
+    fun recordChar(ch: Char, rawOff: Int) {
+        if (mapSize >= mapArr.size) {
+            mapArr = mapArr.copyOf(mapArr.size * 2)
+        }
+        mapArr[mapSize++] = rawOff
+        sb.append(ch)
+    }
+
     var cursor = 0
     val len = rawContent.length
+    while (cursor < len) {
+        val nlIdx = rawContent.indexOf('\n', cursor)
+        val lineEndExcl = if (nlIdx >= 0) nlIdx else len
+        val nextCursor = if (nlIdx >= 0) nlIdx + 1 else len
 
-    fun flushPage(endOffset: Int) {
-        val text = buf.toString().trim('\n')
-        if (text.isNotEmpty() || pages.isEmpty()) {
+        var trimStart = cursor
+        while (trimStart < lineEndExcl &&
+            (rawContent[trimStart].isWhitespace() || rawContent[trimStart] == '\u3000')
+        ) {
+            trimStart++
+        }
+        var trimEnd = lineEndExcl
+        while (trimEnd > trimStart &&
+            (rawContent[trimEnd - 1].isWhitespace() || rawContent[trimEnd - 1] == '\u3000')
+        ) {
+            trimEnd--
+        }
+
+        if (trimStart < trimEnd) {
+            if (sb.isNotEmpty()) {
+                recordChar('\n', trimStart)
+            }
+            recordChar('\u3000', trimStart)
+            recordChar('\u3000', trimStart)
+            for (i in trimStart until trimEnd) {
+                recordChar(rawContent[i], i)
+            }
+        }
+        cursor = nextCursor
+    }
+
+    if (mapSize >= mapArr.size) {
+        mapArr = mapArr.copyOf(mapSize + 1)
+    }
+    mapArr[mapSize++] = len
+    return NormalizedNovelChapter(
+        displayBody = sb.toString(),
+        displayToRawOffset = mapArr.copyOf(mapSize)
+    )
+}
+
+/**
+ * 基于真实排版行高坐标（Compose TextMeasurer / StaticLayout）的像素级满屏分页核心：
+ * 每一页严格装入当前可用像素高度能容纳的最后一行，彻底根治“只有上半屏有字、下半屏留白”或底部裁切问题！
+ */
+internal fun packMeasuredLinesIntoPages(
+    norm: NormalizedNovelChapter,
+    lineTops: FloatArray,
+    lineBottoms: FloatArray,
+    lineStarts: IntArray,
+    lineEnds: IntArray,
+    firstPageBudgetPx: Float,
+    normalPageBudgetPx: Float
+): List<NovelPaginatedPage> {
+    val lineCount = lineTops.size
+    if (norm.displayBody.isBlank() || lineCount == 0) {
+        return listOf(NovelPaginatedPage(0, "", 0, 0))
+    }
+
+    val safeNormalBudget = normalPageBudgetPx.coerceAtLeast(120f)
+    val safeFirstBudget = firstPageBudgetPx.coerceIn(safeNormalBudget * 0.45f, safeNormalBudget)
+    val pages = ArrayList<NovelPaginatedPage>()
+    var startLine = 0
+
+    while (startLine < lineCount) {
+        val budget = if (pages.isEmpty()) safeFirstBudget else safeNormalBudget
+        val pageTop = lineTops[startLine]
+        var endLine = startLine
+        while (endLine + 1 < lineCount && (lineBottoms[endLine + 1] - pageTop) <= budget + 0.5f) {
+            endLine++
+        }
+        val dispStart = lineStarts[startLine].coerceIn(0, norm.displayBody.length)
+        val dispEnd = lineEnds[endLine].coerceIn(dispStart, norm.displayBody.length)
+        val rawSlice = norm.displayBody.substring(dispStart, dispEnd).trimEnd('\n', '\r')
+        val startRaw = norm.rawOffsetAt(dispStart)
+        val endRaw = norm.rawOffsetAt(dispEnd).coerceAtLeast(startRaw)
+
+        if (rawSlice.isNotEmpty() || pages.isEmpty()) {
             pages.add(
                 NovelPaginatedPage(
                     index = pages.size,
-                    text = text,
-                    startCharOffset = pageStartOffset,
-                    endCharOffset = endOffset.coerceAtLeast(pageStartOffset)
+                    text = rawSlice,
+                    startCharOffset = startRaw,
+                    endCharOffset = endRaw
                 )
             )
         }
-        buf.setLength(0)
-        pageStartOffset = endOffset
-        usedLines = 0
+        startLine = endLine + 1
     }
 
-    while (cursor < len) {
-        val nlIdx = rawContent.indexOf('\n', cursor)
-        val segEnd = if (nlIdx >= 0) nlIdx + 1 else len
-        val rawLine = rawContent.substring(cursor, segEnd)
-        val trimmed = rawLine.trim()
-        if (trimmed.isEmpty()) {
-            cursor = segEnd
-            continue
-        }
-        val formattedPara = "　　$trimmed"
-        var sliceStart = 0
-        while (sliceStart < formattedPara.length) {
-            val remainCharsBudget = (safeMaxChars - buf.length).coerceAtLeast(0)
-            val remainLinesBudget = (safeMaxLines - usedLines).coerceAtLeast(0)
-            if ((remainCharsBudget < safeLineWidth || remainLinesBudget <= 0) && buf.isNotEmpty()) {
-                val approxRawConsumed = cursor + sliceStart.coerceAtMost(rawLine.length)
-                flushPage(approxRawConsumed)
-            }
-            val allowedByLines = ((safeMaxLines - usedLines).coerceAtLeast(1)) * safeLineWidth
-            val allowedChars = minOf(
-                formattedPara.length - sliceStart,
-                (safeMaxChars - buf.length).coerceAtLeast(safeLineWidth),
-                allowedByLines
-            )
-            val chunk = formattedPara.substring(sliceStart, sliceStart + allowedChars)
-            if (buf.isNotEmpty()) buf.append("\n\n")
-            buf.append(chunk)
-            val chunkLines = ((chunk.length + safeLineWidth - 1) / safeLineWidth).coerceAtLeast(1) + 1
-            usedLines += chunkLines
-            sliceStart += allowedChars
-            if (sliceStart < formattedPara.length) {
-                val approxRawMid = cursor + ((rawLine.length.toLong() * sliceStart) / formattedPara.length).toInt()
-                flushPage(approxRawMid)
-            }
-        }
-        cursor = segEnd
-    }
-
-    if (buf.isNotEmpty() || pages.isEmpty()) {
-        flushPage(len)
+    if (pages.isEmpty()) {
+        pages.add(NovelPaginatedPage(0, norm.displayBody, 0, norm.rawOffsetAt(norm.displayBody.length)))
     }
     return pages
+}
+
+/**
+ * 纯逻辑兜底分页器（供未完成像素测量首帧及 JVM 单元测试使用）：
+ * 采用紧凑单换行段落与精确视觉行累加，不再因 `\n\n` 双空行导致页面下半屏空置。
+ */
+internal fun paginateNovelChapterText(
+    rawContent: String,
+    maxCharsPerPage: Int,
+    maxLinesPerPage: Int = 24,
+    approxCharsPerLine: Int = 20
+): List<NovelPaginatedPage> {
+    val norm = normalizeNovelChapterForPagination(rawContent)
+    if (norm.displayBody.isBlank()) {
+        return listOf(NovelPaginatedPage(0, "", 0, 0))
+    }
+    val safeLineWidth = approxCharsPerLine.coerceIn(12, 52)
+    val safeMaxLines = maxLinesPerPage.coerceIn(8, 56)
+    val safeMaxChars = maxCharsPerPage.coerceAtLeast(safeLineWidth * safeMaxLines)
+
+    // 将每个自然段按 safeLineWidth 切分为视觉行，然后复用 packMeasuredLinesIntoPages 满屏装填
+    val tops = ArrayList<Float>()
+    val bottoms = ArrayList<Float>()
+    val starts = ArrayList<Int>()
+    val ends = ArrayList<Int>()
+    val unitLinePx = 30f
+    var curY = 0f
+
+    var cursor = 0
+    val text = norm.displayBody
+    while (cursor < text.length) {
+        val nl = text.indexOf('\n', cursor)
+        val paraEnd = if (nl >= 0) nl else text.length
+        var pPos = cursor
+        while (pPos < paraEnd) {
+            val lEnd = minOf(paraEnd, pPos + safeLineWidth)
+            val isLastLineOfPara = lEnd >= paraEnd
+            val endWithNewline = if (isLastLineOfPara && nl >= 0) nl + 1 else lEnd
+            tops.add(curY)
+            curY += unitLinePx
+            bottoms.add(curY)
+            starts.add(pPos)
+            ends.add(endWithNewline)
+            pPos = lEnd
+        }
+        cursor = if (nl >= 0) nl + 1 else text.length
+    }
+
+    val effectiveBudgetLines = minOf(safeMaxLines, (safeMaxChars / safeLineWidth).coerceAtLeast(8))
+    val normalBudgetPx = effectiveBudgetLines * unitLinePx
+    val firstBudgetPx = (effectiveBudgetLines - 2).coerceAtLeast(6) * unitLinePx
+
+    return packMeasuredLinesIntoPages(
+        norm = norm,
+        lineTops = tops.toFloatArray(),
+        lineBottoms = bottoms.toFloatArray(),
+        lineStarts = starts.toIntArray(),
+        lineEnds = ends.toIntArray(),
+        firstPageBudgetPx = firstBudgetPx,
+        normalPageBudgetPx = normalBudgetPx
+    )
 }
 
 internal fun findPageIndexForCharOffset(pages: List<NovelPaginatedPage>, charOffset: Int): Int {
@@ -333,7 +449,7 @@ fun NovelReaderOverlay(
     val listState = rememberLazyListState()
     val rawContent = session.contentText
     val paragraphs = remember(rawContent) {
-        rawContent.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        rawContent.lines().map { it.trim().trim('\u3000') }.filter { it.isNotEmpty() }
     }
     // 竖向滚动段落起始偏移表，用于竖滚 <-> 左右翻页无损互通阅读位置
     val paragraphOffsets = remember(paragraphs, rawContent) {
@@ -351,25 +467,90 @@ fun NovelReaderOverlay(
         offsets
     }
 
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer(cacheSize = 8)
+    var measuredBodyBoxPx by remember { mutableStateOf(IntSize.Zero) }
+
+    val bodyTextStyle = remember(fontSizeSp) {
+        TextStyle(
+            fontSize = fontSizeSp.sp,
+            lineHeight = (fontSizeSp * 1.56f).sp,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+            lineHeightStyle = LineHeightStyle(
+                alignment = LineHeightStyle.Alignment.Proportional,
+                trim = LineHeightStyle.Trim.None
+            )
+        )
+    }
+    val chapterTitleStyle = remember(fontSizeSp) {
+        TextStyle(
+            fontSize = (fontSizeSp + 3).sp,
+            lineHeight = ((fontSizeSp + 3) * 1.35f).sp,
+            fontWeight = FontWeight.Bold,
+            platformStyle = PlatformTextStyle(includeFontPadding = false)
+        )
+    }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = theme.bg
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val widthDpVal = maxWidth.value.coerceAtLeast(300f)
-            val heightDpVal = maxHeight.value.coerceAtLeast(520f)
+            val fallbackWidthPx = with(density) {
+                (maxWidth - 36.dp).coerceAtLeast(240.dp).roundToPx()
+            }
+            val fallbackHeightPx = with(density) {
+                (maxHeight - 64.dp).coerceAtLeast(360.dp).roundToPx()
+            }
+            val viewportWidthPx = if (measuredBodyBoxPx.width > 120) measuredBodyBoxPx.width else fallbackWidthPx
+            val viewportHeightPx = if (measuredBodyBoxPx.height > 200) measuredBodyBoxPx.height else fallbackHeightPx
+            val titleGapPx = with(density) { 8.dp.roundToPx() }
 
-            val approxCharsPerLine = ((widthDpVal - 36f) / (fontSizeSp * 1.04f)).toInt().coerceIn(13, 42)
-            val approxLinesPerPage = ((heightDpVal - 84f) / (fontSizeSp * 1.72f)).toInt().coerceIn(9, 36)
-            val maxCharsPerPage = (approxCharsPerLine * approxLinesPerPage * 0.90f).toInt().coerceIn(180, 1800)
+            val normalizedChapter = remember(rawContent) {
+                normalizeNovelChapterForPagination(rawContent)
+            }
 
-            val pages = remember(rawContent, maxCharsPerPage, approxLinesPerPage, approxCharsPerLine) {
-                paginateNovelChapterText(
-                    rawContent = rawContent,
-                    maxCharsPerPage = maxCharsPerPage,
-                    maxLinesPerPage = approxLinesPerPage,
-                    approxCharsPerLine = approxCharsPerLine
-                )
+            val pages = remember(
+                normalizedChapter,
+                session.currentChapter.title,
+                viewportWidthPx,
+                viewportHeightPx,
+                bodyTextStyle,
+                chapterTitleStyle,
+                density.density,
+                density.fontScale
+            ) {
+                if (normalizedChapter.displayBody.isBlank()) {
+                    listOf(NovelPaginatedPage(0, "", 0, 0))
+                } else {
+                    val safeWidth = viewportWidthPx.coerceAtLeast(180)
+                    val titleText = session.currentChapter.title.ifBlank { "正文" }
+                    val titleMeasured = textMeasurer.measure(
+                        text = AnnotatedString(titleText),
+                        style = chapterTitleStyle,
+                        constraints = Constraints(maxWidth = safeWidth)
+                    )
+                    val firstPageBudget = (viewportHeightPx - titleMeasured.size.height - titleGapPx - 2).toFloat()
+                    val bodyLayout = textMeasurer.measure(
+                        text = AnnotatedString(normalizedChapter.displayBody),
+                        style = bodyTextStyle,
+                        constraints = Constraints(maxWidth = safeWidth)
+                    )
+                    val lc = bodyLayout.lineCount
+                    val tops = FloatArray(lc) { bodyLayout.getLineTop(it) }
+                    val bottoms = FloatArray(lc) { bodyLayout.getLineBottom(it) }
+                    val starts = IntArray(lc) { bodyLayout.getLineStart(it) }
+                    val ends = IntArray(lc) { bodyLayout.getLineEnd(it, visibleEnd = false) }
+                    packMeasuredLinesIntoPages(
+                        norm = normalizedChapter,
+                        lineTops = tops,
+                        lineBottoms = bottoms,
+                        lineStarts = starts,
+                        lineEnds = ends,
+                        firstPageBudgetPx = firstPageBudget,
+                        normalPageBudgetPx = (viewportHeightPx - 2).toFloat()
+                    )
+                }
             }
 
             val initialPageForChapter = remember(session.currentChapter.index, pages.size, session.initialCharOffset, session.initialPageIndex) {
@@ -568,11 +749,14 @@ fun NovelReaderOverlay(
                     }
                 }
                 pageTurnMode == NovelPageTurnMode.HORIZONTAL_PAGER -> {
-                    // 左右翻页模式（手势滑动 + 左1/3上一页、中1/3呼出菜单、右1/3下一页）
+                    // 左右翻页模式（手势滑动 + 左1/3上一页、中1/3呼出菜单、右1/3下一页；像素级满屏排版无半屏留白）
                     val chTitle = session.currentChapter.title
+                    val safePageIdx = pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                    val totalCh = session.chapters.size.coerceAtLeast(1)
+                    val bookPct = (((session.currentChapter.index + (safePageIdx + 1f) / pages.size.coerceAtLeast(1)) / totalCh) * 100f)
+                        .coerceIn(0f, 100f)
 
-                    HorizontalPager(
-                        state = pagerState,
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .pointerInput(pages.size, session.currentChapter.index, autoLoadNextChapter, showHud) {
@@ -611,82 +795,85 @@ fun NovelReaderOverlay(
                                     }
                                 }
                             }
-                    ) { pageIdx ->
-                        val page = pages.getOrNull(pageIdx)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            // 极简顶部微型章节角标（仅1行微弱文字，真全屏阅读感）
-                            Text(
-                                text = chTitle,
-                                color = theme.fg.copy(alpha = 0.45f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        // 极简顶部微型章节角标（仅1行微弱文字，真全屏阅读感）
+                        Text(
+                            text = chTitle,
+                            color = theme.fg.copy(alpha = 0.45f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
 
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.TopStart
-                            ) {
-                                Column {
-                                    if (pageIdx == 0) {
-                                        Text(
-                                            text = chTitle,
-                                            color = theme.fg,
-                                            fontSize = (fontSizeSp + 3).sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(bottom = 10.dp)
-                                        )
-                                    }
-                                    val bodyText = page?.text.orEmpty()
-                                    if (session.highlightSnippet.isNotBlank()) {
-                                        Text(
-                                            text = buildHighlightedAnnotatedText(bodyText, session.highlightSnippet),
-                                            color = theme.fg,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = (fontSizeSp * 1.68).sp
-                                        )
-                                    } else {
-                                        Text(
-                                            text = bodyText,
-                                            color = theme.fg,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = (fontSizeSp * 1.68).sp
-                                        )
+                        // 正文满屏分页区：直接实测真实像素宽高，确保每一页自顶到底铺满整块阅读视口
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .onSizeChanged { sz ->
+                                    if (sz.width > 0 && sz.height > 0 && sz != measuredBodyBoxPx) {
+                                        measuredBodyBoxPx = sz
                                     }
                                 }
-                            }
-
-                            // 极简底栏页码与全书进度微字
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                        ) { pageIdx ->
+                            val page = pages.getOrNull(pageIdx)
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.Top
                             ) {
-                                val totalCh = session.chapters.size.coerceAtLeast(1)
-                                val bookPct = (((session.currentChapter.index + (pageIdx + 1f) / pages.size.coerceAtLeast(1)) / totalCh) * 100f)
-                                    .coerceIn(0f, 100f)
-                                Text(
-                                    text = buildString {
-                                        append("第 ${session.currentChapter.index + 1}/$totalCh 章")
-                                        if (autoPageTurnEnabled) append(" · 自动翻页 ${autoPageIntervalSec.roundToInt()}s")
-                                    },
-                                    color = theme.fg.copy(alpha = 0.45f),
-                                    fontSize = 10.5.sp
-                                )
-                                Text(
-                                    text = "${pageIdx + 1}/${pages.size} 页 · ${"%.1f".format(bookPct)}%",
-                                    color = theme.fg.copy(alpha = 0.45f),
-                                    fontSize = 10.5.sp
-                                )
+                                if (pageIdx == 0) {
+                                    Text(
+                                        text = chTitle.ifBlank { "正文" },
+                                        color = theme.fg,
+                                        style = chapterTitleStyle,
+                                        modifier = Modifier.padding(bottom = 8.dp)
+                                    )
+                                }
+                                val bodyText = page?.text.orEmpty()
+                                if (session.highlightSnippet.isNotBlank()) {
+                                    Text(
+                                        text = buildHighlightedAnnotatedText(bodyText, session.highlightSnippet),
+                                        color = theme.fg,
+                                        style = bodyTextStyle,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Clip,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Text(
+                                        text = bodyText,
+                                        color = theme.fg,
+                                        style = bodyTextStyle,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Clip,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
+                        }
+
+                        // 极简底栏页码与全书进度微字
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = buildString {
+                                    append("第 ${session.currentChapter.index + 1}/$totalCh 章")
+                                    if (autoPageTurnEnabled) append(" · 自动翻页 ${autoPageIntervalSec.roundToInt()}s")
+                                },
+                                color = theme.fg.copy(alpha = 0.45f),
+                                fontSize = 10.5.sp
+                            )
+                            Text(
+                                text = "${safePageIdx + 1}/${pages.size} 页 · ${"%.1f".format(bookPct)}%",
+                                color = theme.fg.copy(alpha = 0.45f),
+                                fontSize = 10.5.sp
+                            )
                         }
                     }
                 }

@@ -152,6 +152,7 @@ fun MainScreen(
 
     val comicBooks by viewModel.comicBooks.collectAsState()
     val comicSourceOptions by viewModel.comicSourceOptions.collectAsState()
+    val comicCategoryOptions by viewModel.comicCategoryOptions.collectAsState()
     val selectedComicMultiSourceIds by viewModel.selectedComicMultiSourceIds.collectAsState()
     val comicMultiSearchStatus by viewModel.comicMultiSearchStatus.collectAsState()
     val comicReaderCategory by viewModel.comicReaderCategory.collectAsState()
@@ -165,6 +166,7 @@ fun MainScreen(
 
     val novelBooks by viewModel.novelBooks.collectAsState()
     val novelSourceOptions by viewModel.novelSourceOptions.collectAsState()
+    val novelCategoryOptions by viewModel.novelCategoryOptions.collectAsState()
     val selectedNovelMultiSourceIds by viewModel.selectedNovelMultiSourceIds.collectAsState()
     val novelMultiSearchStatus by viewModel.novelMultiSearchStatus.collectAsState()
     val novelCategory by viewModel.novelCategory.collectAsState()
@@ -214,12 +216,12 @@ fun MainScreen(
                     title = {
                         Column {
                             Text(
-                                text = "影视仓接口助手 V5.1",
+                                text = "影视仓接口助手 V5.1.1",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 18.sp
                             )
                             Text(
-                                text = "全栈源中心 · 漫短剧&音乐下载歌词 · 多源搜书看漫 · 广告检测&收藏",
+                                text = "全栈源中心 · 漫短剧&音乐下载歌词 · 按源专属分类看漫读小说 · 广告检测",
                                 fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                             )
@@ -534,6 +536,7 @@ fun MainScreen(
                         favoriteIds = favoriteIdSet,
                         comicBooks = comicBooks,
                         comicSourceOptions = comicSourceOptions,
+                        comicCategoryOptions = comicCategoryOptions,
                         selectedComicMultiSourceIds = selectedComicMultiSourceIds,
                         comicMultiSearchStatus = comicMultiSearchStatus,
                         comicCategory = comicReaderCategory,
@@ -555,6 +558,7 @@ fun MainScreen(
                         onToggleComicFavorite = viewModel::toggleComicBookFavorite,
                         novelBooks = novelBooks,
                         novelSourceOptions = novelSourceOptions,
+                        novelCategoryOptions = novelCategoryOptions,
                         selectedNovelMultiSourceIds = selectedNovelMultiSourceIds,
                         novelMultiSearchStatus = novelMultiSearchStatus,
                         novelCategory = novelCategory,
