@@ -18,7 +18,8 @@ import com.ysc.helper.viewmodel.MainViewModel
 
 /**
  * 纯原生 Jetpack Compose 主入口 Activity
- * V5.0 全能媒体工作站：4栏源用分离 + 漫短剧&爱看机器人 + 看漫画 + 小说阅读&整本TXT下载 + 听书音乐 + 整体收藏统计
+ * V5.1 全能媒体工作站：8项核心升级全面落地（漫画提前预载&亮度、小说左右/自动翻页&精准偏移记忆&成人源专组、
+ * 7类全量扫描历史&多源搜书、源在上分类在下双层规范、源中心上滑收拢、万章滑条跳章、离线小说广告&涉黄网址检测、音乐下载&同步LRC歌词）
  */
 class MainActivity : ComponentActivity() {
 
@@ -108,6 +109,18 @@ class MainActivity : ComponentActivity() {
                     if (targetUri != null) mainViewModel.writePendingOfflineNovelTxtToUri(targetUri)
                 }
 
+                val saveOfflineMusicLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("audio/*")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writePendingOfflineMusicToUri(targetUri)
+                }
+
+                val openLocalLrcLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { sourceUri ->
+                    if (sourceUri != null) mainViewModel.importCustomLrcFromUri(sourceUri)
+                }
+
                 val saveFavoritesBackupLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
@@ -154,6 +167,12 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestCreateOfflineNovelTxtDocument = { defaultName ->
                         saveOfflineNovelTxtLauncher.launch(defaultName)
+                    },
+                    onRequestCreateOfflineMusicDocument = { defaultName ->
+                        saveOfflineMusicLauncher.launch(defaultName)
+                    },
+                    onRequestOpenLocalLrcFile = {
+                        openLocalLrcLauncher.launch(arrayOf("*/*"))
                     },
                     onRequestCreateFavoritesBackupDocument = {
                         saveFavoritesBackupLauncher.launch("ysc_global_favorites_${System.currentTimeMillis() / 1000}.json")

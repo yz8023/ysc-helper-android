@@ -95,7 +95,8 @@ class YscApplication : Application() {
         )
         audioMediaEngine = AudioMediaEngine(
             threadPoolManager = threadPoolManager,
-            httpClient = probeHttpClient
+            httpClient = probeHttpClient,
+            offlineMusicDir = File(filesDir, "music_offline")
         )
         shortDramaEngine = ShortDramaEngine(
             threadPoolManager = threadPoolManager,

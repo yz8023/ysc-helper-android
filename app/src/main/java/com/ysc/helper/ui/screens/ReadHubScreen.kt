@@ -3,7 +3,6 @@ package com.ysc.helper.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,8 +21,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -31,9 +28,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileDownloadDone
+import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -71,30 +69,47 @@ import androidx.compose.ui.window.Dialog
 import com.ysc.helper.comic.ComicReaderEngine
 import com.ysc.helper.model.ComicBookItem
 import com.ysc.helper.model.ComicChapterItem
+import com.ysc.helper.model.NovelAdInspectionReport
+import com.ysc.helper.model.NovelAdOccurrence
 import com.ysc.helper.model.NovelBookItem
 import com.ysc.helper.model.NovelChapterItem
 import com.ysc.helper.model.NovelDownloadProgress
 import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ReadHubSubTab
+import com.ysc.helper.model.ReadableSourceOption
 import com.ysc.helper.novel.NovelEngine
 import com.ysc.helper.ui.components.AsyncRefererImage
+import com.ysc.helper.ui.components.MultiSourcePickerDialog
+import com.ysc.helper.ui.components.NovelAdInspectionDialog
+import com.ysc.helper.ui.components.NovelTocFastJumpDialog
+import com.ysc.helper.ui.components.SourceCategoryTwoTierBar
+import com.ysc.helper.ui.components.TierOptionItem
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusBadRed
 import com.ysc.helper.ui.theme.StatusOkGreen
 
+const val NOVEL_CATEGORY_OFFLINE = "__offline_novels__"
+const val NOVEL_CATEGORY_ADULT_GROUP = "__adult_novel_sources__"
+
 /**
- * V5.0 Tab 3：「书漫阁」
- * - 看漫画：漫客栈 + 包子漫画多域名自动容灾直连，支持搜索、选话、正倒序目录与内置高清防盗链条漫阅读器
- * - 读小说·整本下载：七猫精品 + 酷喔书城双引擎，支持在线搜书护眼阅读、10线程并发「下载整本(.txt)」离线秒读与导出到手机
+ * V5.1 Tab 3：「书漫阁」（Requirements 2, 3, 4, 6, 7）
+ * - 严格遵守「上排选源 · 下排分类分组」双层隔离布局（绝不混排在同一排）；
+ * - 完整接入已扫描的开源阅读书源与异次元/阅读漫画源（含独立保留的「🔞 成人书源专组」）；
+ * - 支持「一次性搜索全部书源/漫画源」与「勾选指定多源并发搜索」，结果流式秒出；
+ * - 小说超长目录支持滑条快速拖动与一键跳转到第 N 章；
+ * - 已下载小说内置「🔍广告/涉黄网址深度检测」，相同广告合并说明次数，逐条列出并支持点击直接跳转正文查看与一键净化。
  */
 @Composable
 fun ReadHubScreen(
     activeSubTab: ReadHubSubTab,
     onSelectSubTab: (ReadHubSubTab) -> Unit,
     favoriteIds: Set<String>,
-    // 漫画阅读模块
+    // 漫画阅读模块 + 已扫描漫画源 + 多源搜索
     comicBooks: List<ComicBookItem>,
+    comicSourceOptions: List<ReadableSourceOption>,
+    selectedComicMultiSourceIds: Set<String>,
+    comicMultiSearchStatus: String,
     comicCategory: String,
     comicProvider: String,
     comicKeyword: String,
@@ -105,14 +120,18 @@ fun ReadHubScreen(
     fetchImageBytes: suspend (String, String, String) -> ByteArray?,
     onSelectComicCategory: (String) -> Unit,
     onSelectComicProvider: (String) -> Unit,
+    onApplyComicMultiSources: (Set<String>, Boolean) -> Unit,
     onComicKeywordChange: (String) -> Unit,
     onSubmitComicSearch: () -> Unit,
     onOpenComicToc: (ComicBookItem) -> Unit,
     onCloseComicToc: () -> Unit,
     onOpenComicChapterReader: (ComicBookItem, ComicChapterItem, List<ComicChapterItem>) -> Unit,
     onToggleComicFavorite: (ComicBookItem) -> Unit,
-    // 小说阅读与整本下载模块
+    // 小说阅读、扫描书源多源搜书、整本下载与广告/涉黄网址检测模块
     novelBooks: List<NovelBookItem>,
+    novelSourceOptions: List<ReadableSourceOption>,
+    selectedNovelMultiSourceIds: Set<String>,
+    novelMultiSearchStatus: String,
     novelCategory: String,
     novelProvider: String,
     novelKeyword: String,
@@ -122,8 +141,11 @@ fun ReadHubScreen(
     loadingNovelToc: Boolean,
     novelDownloadProgress: NovelDownloadProgress,
     offlineNovels: List<OfflineNovelRecord>,
+    adInspectionReport: NovelAdInspectionReport?,
+    inspectingNovelAds: Boolean,
     onSelectNovelCategory: (String) -> Unit,
     onSelectNovelProvider: (String) -> Unit,
+    onApplyNovelMultiSources: (Set<String>, Boolean) -> Unit,
     onNovelKeywordChange: (String) -> Unit,
     onSubmitNovelSearch: () -> Unit,
     onOpenNovelReader: (NovelBookItem, Int?) -> Unit,
@@ -132,29 +154,41 @@ fun ReadHubScreen(
     onStartFullNovelDownload: (NovelBookItem) -> Unit,
     onCancelFullNovelDownload: () -> Unit,
     onExportOfflineNovelTxt: (String) -> Unit,
+    onInspectOfflineNovelAds: (String) -> Unit,
+    onJumpToNovelAdOccurrence: (NovelBookItem, NovelAdOccurrence) -> Unit,
+    onStripOfflineNovelAds: (String, Set<String>) -> Unit,
+    onDismissAdInspectionReport: () -> Unit,
     onToggleNovelFavorite: (NovelBookItem) -> Unit
 ) {
     val offlineBookIds = remember(offlineNovels) { offlineNovels.mapTo(HashSet()) { it.book.id } }
+    val savedProgressByBookId = remember(offlineNovels) {
+        offlineNovels.associateBy { it.book.id }
+    }
+
+    var showComicMultiPicker by remember { mutableStateOf(false) }
+    var showNovelMultiPicker by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 顶部 2 栏大胶囊切换
+        // 顶部 2 栏大胶囊切换 + 扫描源接入数徽标
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
                 .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             ReadHubSubTab.entries.forEach { tab ->
                 val icon = if (tab == ReadHubSubTab.COMIC_READER) Icons.Default.AutoStories else Icons.AutoMirrored.Filled.MenuBook
+                val srcCount = if (tab == ReadHubSubTab.COMIC_READER) comicSourceOptions.size else novelSourceOptions.size
                 FilterChip(
                     selected = activeSubTab == tab,
                     onClick = { onSelectSubTab(tab) },
                     leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = {
                         Text(
-                            text = tab.title,
-                            fontSize = 12.5.sp,
+                            text = "${tab.title} (${srcCount}源)",
+                            fontSize = 12.sp,
                             fontWeight = if (activeSubTab == tab) FontWeight.ExtraBold else FontWeight.Medium
                         )
                     }
@@ -166,6 +200,9 @@ fun ReadHubScreen(
             when (activeSubTab) {
                 ReadHubSubTab.COMIC_READER -> ComicBrowseAndSearchPanel(
                     books = comicBooks,
+                    sourceOptions = comicSourceOptions,
+                    selectedMultiIds = selectedComicMultiSourceIds,
+                    multiSearchStatus = comicMultiSearchStatus,
                     selectedCategory = comicCategory,
                     selectedProvider = comicProvider,
                     keyword = comicKeyword,
@@ -174,6 +211,7 @@ fun ReadHubScreen(
                     fetchImageBytes = fetchImageBytes,
                     onSelectCategory = onSelectComicCategory,
                     onSelectProvider = onSelectComicProvider,
+                    onOpenMultiSourcePicker = { showComicMultiPicker = true },
                     onKeywordChange = onComicKeywordChange,
                     onSubmitSearch = onSubmitComicSearch,
                     onOpenComic = onOpenComicToc,
@@ -182,15 +220,21 @@ fun ReadHubScreen(
 
                 ReadHubSubTab.NOVEL_READER -> NovelBrowseAndDownloadPanel(
                     books = novelBooks,
+                    sourceOptions = novelSourceOptions,
+                    selectedMultiIds = selectedNovelMultiSourceIds,
+                    multiSearchStatus = novelMultiSearchStatus,
                     selectedCategory = novelCategory,
                     selectedProvider = novelProvider,
                     keyword = novelKeyword,
                     loading = loadingNovels,
                     favoriteIds = favoriteIds,
                     offlineBookIds = offlineBookIds,
+                    offlineRecords = offlineNovels,
+                    inspectingAds = inspectingNovelAds,
                     downloadProgress = novelDownloadProgress,
                     onSelectCategory = onSelectNovelCategory,
                     onSelectProvider = onSelectNovelProvider,
+                    onOpenMultiSourcePicker = { showNovelMultiPicker = true },
                     onKeywordChange = onNovelKeywordChange,
                     onSubmitSearch = onSubmitNovelSearch,
                     onReadBook = { b -> onOpenNovelReader(b, null) },
@@ -198,10 +242,47 @@ fun ReadHubScreen(
                     onDownloadFullBook = onStartFullNovelDownload,
                     onCancelDownload = onCancelFullNovelDownload,
                     onExportOfflineTxt = onExportOfflineNovelTxt,
+                    onInspectOfflineAds = onInspectOfflineNovelAds,
                     onToggleFavorite = onToggleNovelFavorite
                 )
             }
         }
+    }
+
+    // 漫画多源自由勾选弹窗（Requirement 3）
+    if (showComicMultiPicker) {
+        MultiSourcePickerDialog(
+            title = "选择要搜索的漫画图源（共 ${comicSourceOptions.size} 源）",
+            allSources = comicSourceOptions,
+            initialSelectedIds = selectedComicMultiSourceIds,
+            onConfirmSelection = { ids ->
+                showComicMultiPicker = false
+                onApplyComicMultiSources(ids, false)
+            },
+            onSelectAllAndSearch = {
+                showComicMultiPicker = false
+                onApplyComicMultiSources(comicSourceOptions.mapTo(LinkedHashSet()) { it.providerId }, true)
+            },
+            onDismiss = { showComicMultiPicker = false }
+        )
+    }
+
+    // 小说多源自由勾选弹窗（含独立成人书源专组，Requirement 2 & 3）
+    if (showNovelMultiPicker) {
+        MultiSourcePickerDialog(
+            title = "选择要搜索的小说书源（共 ${novelSourceOptions.size} 源）",
+            allSources = novelSourceOptions,
+            initialSelectedIds = selectedNovelMultiSourceIds,
+            onConfirmSelection = { ids ->
+                showNovelMultiPicker = false
+                onApplyNovelMultiSources(ids, false)
+            },
+            onSelectAllAndSearch = {
+                showNovelMultiPicker = false
+                onApplyNovelMultiSources(novelSourceOptions.mapTo(LinkedHashSet()) { it.providerId }, true)
+            },
+            onDismiss = { showNovelMultiPicker = false }
+        )
     }
 
     // 漫画章节选择弹窗
@@ -224,7 +305,7 @@ fun ReadHubScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(selectedComicForToc.title, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, maxLines = 1)
                             Text(
-                                "${selectedComicForToc.providerName} · 共 ${comicChapters.size} 话",
+                                "${selectedComicForToc.providerName} · 共 ${comicChapters.size} 话（阅读中自动预加载下一话）",
                                 fontSize = 11.5.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                             )
@@ -241,7 +322,7 @@ fun ReadHubScreen(
                         }
                     } else if (comicChapters.isEmpty()) {
                         Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-                            Text("暂未解析到章节，请换一个漫画源尝试", fontSize = 12.5.sp)
+                            Text("暂未解析到章节，可点击「多源搜漫」切换其他图源", fontSize = 12.5.sp)
                         }
                     } else {
                         Button(
@@ -250,7 +331,7 @@ fun ReadHubScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("🎨 从第 1 话开始阅读（${comicChapters.first().title}）", fontWeight = FontWeight.Bold)
+                            Text("🎨 从第 1 话开始连续阅读（${comicChapters.first().title}）", fontWeight = FontWeight.Bold)
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
@@ -278,52 +359,55 @@ fun ReadHubScreen(
         }
     }
 
-    // 小说目录选择弹窗
+    // 小说超长目录滑条快选 + 一键跳转到第 N 章弹窗（Requirement 6）
     if (selectedNovelForToc != null) {
-        Dialog(onDismissRequest = onCloseNovelToc) {
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text("《${selectedNovelForToc.title}》目录（共 ${novelChapters.size} 章）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    if (loadingNovelToc) {
-                        Box(modifier = Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                        }
-                    } else {
-                        LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
-                            itemsIndexed(novelChapters) { idx, ch ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onOpenNovelReader(selectedNovelForToc, idx) }
-                                        .padding(vertical = 8.dp, horizontal = 4.dp)
-                                ) {
-                                    Text(
-                                        text = ch.title,
-                                        fontSize = 13.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = onCloseNovelToc) { Text("关闭") }
+        if (loadingNovelToc) {
+            Dialog(onDismissRequest = onCloseNovelToc) {
+                Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("正在拉取《${selectedNovelForToc.title}》全本章节目录...", fontSize = 13.sp)
                     }
                 }
             }
+        } else {
+            NovelTocFastJumpDialog(
+                bookTitle = selectedNovelForToc.title,
+                chapters = novelChapters,
+                currentChapterIndex = 0,
+                onSelectChapterIndex = { idx ->
+                    onOpenNovelReader(selectedNovelForToc, idx)
+                },
+                onDismiss = onCloseNovelToc
+            )
         }
+    }
+
+    // 离线小说广告 & 涉黄网址深度检测报告弹窗（Requirement 7）
+    if (adInspectionReport != null) {
+        NovelAdInspectionDialog(
+            report = adInspectionReport,
+            onJumpToOccurrence = { occ ->
+                onJumpToNovelAdOccurrence(adInspectionReport.book, occ)
+            },
+            onStripSelectedAds = { snippets ->
+                onStripOfflineNovelAds(adInspectionReport.book.id, snippets)
+            },
+            onDismiss = onDismissAdInspectionReport
+        )
     }
 }
 
 @Composable
 private fun ComicBrowseAndSearchPanel(
     books: List<ComicBookItem>,
+    sourceOptions: List<ReadableSourceOption>,
+    selectedMultiIds: Set<String>,
+    multiSearchStatus: String,
     selectedCategory: String,
     selectedProvider: String,
     keyword: String,
@@ -332,11 +416,36 @@ private fun ComicBrowseAndSearchPanel(
     fetchImageBytes: suspend (String, String, String) -> ByteArray?,
     onSelectCategory: (String) -> Unit,
     onSelectProvider: (String) -> Unit,
+    onOpenMultiSourcePicker: () -> Unit,
     onKeywordChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onOpenComic: (ComicBookItem) -> Unit,
     onToggleFavorite: (ComicBookItem) -> Unit
 ) {
+    val tierSources = remember(sourceOptions, selectedMultiIds.size) {
+        buildList {
+            add(TierOptionItem(ComicReaderEngine.PROVIDER_ALL, "🔥全源搜索(${sourceOptions.size})", isAccent = true))
+            add(
+                TierOptionItem(
+                    ComicReaderEngine.PROVIDER_CUSTOM_MULTI,
+                    if (selectedMultiIds.isEmpty()) "🎯自选多源" else "🎯自选(${selectedMultiIds.size}源)",
+                    isAccent = selectedMultiIds.isNotEmpty()
+                )
+            )
+            sourceOptions.take(60).forEach { opt ->
+                add(TierOptionItem(opt.providerId, opt.name))
+            }
+        }
+    }
+    val tierCategories = remember {
+        listOf(
+            TierOptionItem(ComicReaderEngine.CAT_HOT, ComicReaderEngine.CAT_HOT),
+            TierOptionItem(ComicReaderEngine.CAT_LATEST, ComicReaderEngine.CAT_LATEST),
+            TierOptionItem(ComicReaderEngine.CAT_CN, ComicReaderEngine.CAT_CN),
+            TierOptionItem(ComicReaderEngine.CAT_JP, ComicReaderEngine.CAT_JP)
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -346,7 +455,7 @@ private fun ComicBrowseAndSearchPanel(
             OutlinedTextField(
                 value = keyword,
                 onValueChange = onKeywordChange,
-                placeholder = { Text("双源并发搜国漫 / 日漫 / 热血 / 修仙...", fontSize = 12.sp) },
+                placeholder = { Text("搜漫画名 / 作者（支持全图源并发搜与自选图源搜）...", fontSize = 12.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (keyword.isNotEmpty()) {
@@ -366,7 +475,6 @@ private fun ComicBrowseAndSearchPanel(
             )
             Button(
                 onClick = onSubmitSearch,
-                enabled = !loading,
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
             ) {
@@ -375,46 +483,78 @@ private fun ComicBrowseAndSearchPanel(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                ComicReaderEngine.CAT_HOT,
-                ComicReaderEngine.CAT_LATEST,
-                ComicReaderEngine.CAT_CN,
-                ComicReaderEngine.CAT_JP
-            ).forEach { cat ->
-                FilterChip(
-                    selected = keyword.isBlank() && selectedCategory == cat,
-                    onClick = { onSelectCategory(cat) },
-                    label = { Text(cat, fontSize = 11.5.sp) }
-                )
+
+        // 严格「上排漫画源 · 下排分类分组」双层选择器（Requirement 3 & 4）
+        SourceCategoryTwoTierBar(
+            sourceRowTitle = "漫画源",
+            sourceOptions = tierSources,
+            selectedSourceId = selectedProvider,
+            onSelectSource = { id ->
+                if (id == ComicReaderEngine.PROVIDER_CUSTOM_MULTI && selectedMultiIds.isEmpty()) {
+                    onOpenMultiSourcePicker()
+                } else {
+                    onSelectProvider(id)
+                }
+            },
+            categoryRowTitle = "分类",
+            categoryOptions = tierCategories,
+            selectedCategoryId = if (keyword.isBlank()) selectedCategory else "",
+            onSelectCategory = onSelectCategory,
+            trailingSourceAction = {
+                OutlinedButton(
+                    onClick = onOpenMultiSourcePicker,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("选源", fontSize = 11.sp)
+                }
             }
-            listOf(
-                "all" to "全部图源",
-                ComicReaderEngine.PROVIDER_MKZHAN to "漫客栈高清",
-                ComicReaderEngine.PROVIDER_BAOZI to "包子漫画"
-            ).forEach { (pid, label) ->
-                FilterChip(
-                    selected = selectedProvider == pid,
-                    onClick = { onSelectProvider(pid) },
-                    label = { Text(label, fontSize = 11.sp) }
-                )
-            }
+        )
+
+        if (multiSearchStatus.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = multiSearchStatus,
+                fontSize = 11.sp,
+                color = PrimaryBlue,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        if (loading) {
+        if (loading && books.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
+        } else if (books.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = if (keyword.isNotBlank()) "当前所选漫画源未搜到「$keyword」" else "当前图源分类暂无推荐，可直接输入关键词搜索",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    )
+                    if (keyword.isNotBlank() && selectedProvider != ComicReaderEngine.PROVIDER_ALL) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(onClick = { onSelectProvider(ComicReaderEngine.PROVIDER_ALL) }) {
+                            Text("🔥 一键切换搜索全部 ${sourceOptions.size} 个漫画源")
+                        }
+                    }
+                }
+            }
         } else {
+            if (loading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.5.dp))
+            }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 20.dp),
+                contentPadding = PaddingValues(bottom = 20.dp, top = 4.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(books, key = { it.id }) { comic ->
@@ -485,15 +625,21 @@ private fun ComicBrowseAndSearchPanel(
 @Composable
 private fun NovelBrowseAndDownloadPanel(
     books: List<NovelBookItem>,
+    sourceOptions: List<ReadableSourceOption>,
+    selectedMultiIds: Set<String>,
+    multiSearchStatus: String,
     selectedCategory: String,
     selectedProvider: String,
     keyword: String,
     loading: Boolean,
     favoriteIds: Set<String>,
     offlineBookIds: Set<String>,
+    offlineRecords: List<OfflineNovelRecord>,
+    inspectingAds: Boolean,
     downloadProgress: NovelDownloadProgress,
     onSelectCategory: (String) -> Unit,
     onSelectProvider: (String) -> Unit,
+    onOpenMultiSourcePicker: () -> Unit,
     onKeywordChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onReadBook: (NovelBookItem) -> Unit,
@@ -501,8 +647,67 @@ private fun NovelBrowseAndDownloadPanel(
     onDownloadFullBook: (NovelBookItem) -> Unit,
     onCancelDownload: () -> Unit,
     onExportOfflineTxt: (String) -> Unit,
+    onInspectOfflineAds: (String) -> Unit,
     onToggleFavorite: (NovelBookItem) -> Unit
 ) {
+    val adultSources = remember(sourceOptions) { sourceOptions.filter { it.isAdult } }
+    val sourceVisibleOptions = remember(sourceOptions, selectedCategory) {
+        if (selectedCategory == NOVEL_CATEGORY_ADULT_GROUP && adultSources.isNotEmpty()) {
+            adultSources
+        } else {
+            sourceOptions
+        }
+    }
+
+    val tierSources = remember(sourceVisibleOptions, sourceOptions.size, selectedMultiIds.size) {
+        buildList {
+            add(TierOptionItem(NovelEngine.PROVIDER_ALL, "🔥全源搜书(${sourceOptions.size})", isAccent = true))
+            add(
+                TierOptionItem(
+                    NovelEngine.PROVIDER_CUSTOM_MULTI,
+                    if (selectedMultiIds.isEmpty()) "🎯自选多源" else "🎯自选(${selectedMultiIds.size}源)",
+                    isAccent = selectedMultiIds.isNotEmpty()
+                )
+            )
+            sourceVisibleOptions.take(80).forEach { opt ->
+                val label = if (opt.isAdult) "🔞${opt.name}" else opt.name
+                add(TierOptionItem(opt.providerId, label, isAccent = opt.isAdult))
+            }
+        }
+    }
+
+    val tierCategories = remember(offlineRecords.size, adultSources.size) {
+        buildList {
+            NovelEngine.CATEGORIES.filter { it != NovelEngine.ADULT_GROUP_LABEL }.forEach { cat ->
+                add(TierOptionItem(cat, cat))
+            }
+            add(
+                TierOptionItem(
+                    id = NOVEL_CATEGORY_OFFLINE,
+                    label = "📥已下载整本(${offlineRecords.size})",
+                    isAccent = offlineRecords.isNotEmpty()
+                )
+            )
+            if (adultSources.isNotEmpty()) {
+                add(
+                    TierOptionItem(
+                        id = NOVEL_CATEGORY_ADULT_GROUP,
+                        label = "🔞成人书源专组(${adultSources.size})",
+                        isAccent = true
+                    )
+                )
+            }
+        }
+    }
+
+    val displayBooks = remember(books, offlineRecords, selectedCategory, keyword) {
+        if (keyword.isBlank() && selectedCategory == NOVEL_CATEGORY_OFFLINE) {
+            offlineRecords.map { it.book }
+        } else {
+            books
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         // 多线程整本下载实时进度横幅
         if (downloadProgress.running || downloadProgress.statusText.isNotBlank()) {
@@ -557,7 +762,7 @@ private fun NovelBrowseAndDownloadPanel(
             OutlinedTextField(
                 value = keyword,
                 onValueChange = onKeywordChange,
-                placeholder = { Text("搜书名 / 作者 / 主角（支持阅读与一键整本TXT下载）...", fontSize = 12.sp) },
+                placeholder = { Text("搜书名 / 作者（支持全书源一键搜或自选书源搜）...", fontSize = 12.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (keyword.isNotEmpty()) {
@@ -577,7 +782,6 @@ private fun NovelBrowseAndDownloadPanel(
             )
             Button(
                 onClick = onSubmitSearch,
-                enabled = !loading,
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
             ) {
@@ -586,42 +790,99 @@ private fun NovelBrowseAndDownloadPanel(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            NovelEngine.CATEGORIES.forEach { cat ->
-                FilterChip(
-                    selected = keyword.isBlank() && selectedCategory == cat,
-                    onClick = { onSelectCategory(cat) },
-                    label = { Text(cat, fontSize = 11.5.sp) }
-                )
+
+        // 严格「上排小说书源 · 下排分类分组」双层隔离选择器（Requirements 2, 3, 4）
+        SourceCategoryTwoTierBar(
+            sourceRowTitle = "书源",
+            sourceOptions = tierSources,
+            selectedSourceId = selectedProvider,
+            onSelectSource = { id ->
+                if (id == NovelEngine.PROVIDER_CUSTOM_MULTI && selectedMultiIds.isEmpty()) {
+                    onOpenMultiSourcePicker()
+                } else {
+                    onSelectProvider(id)
+                }
+            },
+            categoryRowTitle = "分类",
+            categoryOptions = tierCategories,
+            selectedCategoryId = if (keyword.isBlank()) selectedCategory else "",
+            onSelectCategory = { cat ->
+                if (cat == NOVEL_CATEGORY_ADULT_GROUP && adultSources.isNotEmpty()) {
+                    onSelectCategory(cat)
+                    onOpenMultiSourcePicker()
+                } else {
+                    onSelectCategory(cat)
+                }
+            },
+            trailingSourceAction = {
+                OutlinedButton(
+                    onClick = onOpenMultiSourcePicker,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("选书源", fontSize = 11.sp)
+                }
             }
-            listOf(
-                "all" to "聚合书城",
-                NovelEngine.PROVIDER_QIMAO to "七猫精品",
-                NovelEngine.PROVIDER_KUWO to "酷喔书城"
-            ).forEach { (pid, label) ->
-                FilterChip(
-                    selected = selectedProvider == pid,
-                    onClick = { onSelectProvider(pid) },
-                    label = { Text(label, fontSize = 11.sp) }
-                )
-            }
+        )
+
+        if (multiSearchStatus.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = multiSearchStatus,
+                fontSize = 11.sp,
+                color = PrimaryBlue,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        if (loading) {
+        if (loading && displayBooks.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
+        } else if (displayBooks.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
+                    val emptyText = when {
+                        selectedCategory == NOVEL_CATEGORY_OFFLINE && keyword.isBlank() ->
+                            "尚未下载离线小说，点击任意书籍卡片「下载整本」即可缓存至本地并支持广告/涉黄网址深度检测"
+                        keyword.isNotBlank() ->
+                            "当前书源未找到《$keyword》，可点击下方按钮一次性搜索全部书源或指定书源"
+                        else ->
+                            "当前扫描书源需输入书名/作者关键词检索，或切换七猫/酷喔查看榜单"
+                    }
+                    Text(
+                        text = emptyText,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    )
+                    if (keyword.isNotBlank() && selectedProvider != NovelEngine.PROVIDER_ALL) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onSelectProvider(NovelEngine.PROVIDER_ALL) }) {
+                                Text("🔥 一次性搜索全部 ${sourceOptions.size} 个书源")
+                            }
+                            OutlinedButton(onClick = onOpenMultiSourcePicker) {
+                                Text("🎯 选择指定书源")
+                            }
+                        }
+                    }
+                }
+            }
         } else {
+            if (loading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.5.dp))
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 20.dp)
+                contentPadding = PaddingValues(bottom = 20.dp, top = 4.dp)
             ) {
-                items(books, key = { it.id }) { book ->
+                items(displayBooks, key = { it.id }) { book ->
                     val isFav = book.id in favoriteIds
                     val isOffline = book.id in offlineBookIds
                     Card(
@@ -681,38 +942,53 @@ private fun NovelBrowseAndDownloadPanel(
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Button(
                                     onClick = { onReadBook(book) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(if (isOffline) "📖 离线秒读" else "📖 在线阅读", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = if (isOffline) "📖 继续阅读" else "📖 在线阅读",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                                 OutlinedButton(
                                     onClick = { onOpenToc(book) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                    Text("目录", fontSize = 11.5.sp)
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text("目录", fontSize = 11.sp)
                                 }
                                 if (isOffline) {
+                                    OutlinedButton(
+                                        onClick = { onInspectOfflineAds(book.id) },
+                                        enabled = !inspectingAds,
+                                        border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.55f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626)),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.Policy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text("查广告", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
                                     Button(
                                         onClick = { onExportOfflineTxt(book.id) },
                                         colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                                     ) {
                                         Icon(Icons.Default.FileDownloadDone, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                        Text("导出TXT", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text("导出", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
                                     }
                                 } else {
                                     OutlinedButton(
                                         onClick = { onDownloadFullBook(book) },
                                         enabled = !downloadProgress.running,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
                                     ) {
                                         Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(14.dp))
                                         Spacer(modifier = Modifier.width(3.dp))

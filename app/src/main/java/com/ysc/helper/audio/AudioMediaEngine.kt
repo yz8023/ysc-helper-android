@@ -7,6 +7,9 @@ import com.ysc.helper.model.AudioSourceItem
 import com.ysc.helper.model.AudioSourceKind
 import com.ysc.helper.model.AudioSourceSnapshot
 import com.ysc.helper.model.DanmuSourceItem
+import com.ysc.helper.model.LyricsPayload
+import com.ysc.helper.model.MusicDownloadProgress
+import com.ysc.helper.model.OfflineMusicRecord
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
@@ -22,6 +25,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -52,13 +58,33 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AudioMediaEngine(
     private val threadPoolManager: ThreadPoolManager,
-    private val httpClient: ProbeHttpClient
+    private val httpClient: ProbeHttpClient,
+    private val offlineMusicDir: File = File(System.getProperty("java.io.tmpdir"), "ysc_offline_music")
 ) {
+    @Serializable
+    private data class OfflineMusicIndexPayload(
+        val records: List<OfflineMusicRecord> = emptyList()
+    )
+
     companion object {
+        const val PROVIDER_ALL = "all"
         const val PROVIDER_BOOKAN = "bookan"
         const val PROVIDER_KUWO = "kuwo"
         const val PROVIDER_GDSTUDIO = "gdstudio"
         const val PROVIDER_ITUNES = "itunes"
+
+        val AUDIOBOOK_PROVIDERS = listOf(
+            PROVIDER_ALL to "聚合全源",
+            PROVIDER_BOOKAN to "博看正版馆",
+            PROVIDER_KUWO to "酷我有声"
+        )
+
+        val MUSIC_PROVIDERS = listOf(
+            PROVIDER_ALL to "聚合全源",
+            PROVIDER_KUWO to "酷我无损直链",
+            PROVIDER_GDSTUDIO to "云音聚合",
+            PROVIDER_ITUNES to "AAC高品试听"
+        )
 
         val AUDIOBOOK_CATEGORIES = listOf(
             "经典有声" to "1312",
@@ -114,6 +140,8 @@ class AudioMediaEngine(
     }
 
     private val idSeq = AtomicLong(1L)
+    private val offlineMusicLock = Any()
+    private val offlineMusicIndexFile get() = File(offlineMusicDir, "offline_music_index.json")
 
     /* ==================== 1. 音乐源（洛雪 LX .js 等）独立抓取与测速 ==================== */
 
@@ -428,16 +456,21 @@ class AudioMediaEngine(
         }.awaitAll().sortedWith(compareByDescending<DanmuSourceItem> { it.available }.thenBy { it.latencyMs })
     }
 
-    /* ==================== 4. 内置全能在线听书 & 在线音乐试听播放解析 ==================== */
+    /* ==================== 4. 内置全能在线听书 & 在线音乐试听播放、歌词与本地下载 ==================== */
 
     suspend fun browseListenCatalog(
         mode: AudioSourceKind,
-        categoryLabel: String
+        categoryLabel: String,
+        providerFilter: String = PROVIDER_ALL
     ): List<AudioPlayableItem> {
         return if (mode == AudioSourceKind.AUDIOBOOK) {
             val catId = AUDIOBOOK_CATEGORIES.firstOrNull { it.first == categoryLabel }?.second ?: "1312"
-            fetchBookanCategory(catId, page = 1).ifEmpty {
-                searchKuwoTracks("有声小说 $categoryLabel", AudioSourceKind.AUDIOBOOK)
+            when (providerFilter) {
+                PROVIDER_BOOKAN -> fetchBookanCategory(catId, page = 1)
+                PROVIDER_KUWO -> searchKuwoTracks("有声小说 $categoryLabel", AudioSourceKind.AUDIOBOOK)
+                else -> fetchBookanCategory(catId, page = 1).ifEmpty {
+                    searchKuwoTracks("有声小说 $categoryLabel", AudioSourceKind.AUDIOBOOK)
+                }
             }
         } else {
             val kw = when (categoryLabel) {
@@ -449,29 +482,32 @@ class AudioMediaEngine(
                 "国风古韵" -> "国风"
                 else -> categoryLabel
             }
-            searchMusicAggregated(kw)
+            searchMusicAggregated(kw, providerFilter)
         }
     }
 
     suspend fun searchListenItems(
         mode: AudioSourceKind,
-        keyword: String
+        keyword: String,
+        providerFilter: String = PROVIDER_ALL
     ): List<AudioPlayableItem> = coroutineScope {
         val kw = keyword.trim()
         if (kw.isEmpty()) {
             val defCat = if (mode == AudioSourceKind.AUDIOBOOK) AUDIOBOOK_CATEGORIES.first().first else MUSIC_CATEGORIES.first()
-            return@coroutineScope browseListenCatalog(mode, defCat)
+            return@coroutineScope browseListenCatalog(mode, defCat, providerFilter)
         }
         if (mode == AudioSourceKind.AUDIOBOOK) {
-            val bJob = async(threadPoolManager.probeIoDispatcher) {
+            val wantBookan = providerFilter == PROVIDER_ALL || providerFilter == PROVIDER_BOOKAN
+            val wantKuwo = providerFilter == PROVIDER_ALL || providerFilter == PROVIDER_KUWO
+            val bJob: kotlinx.coroutines.Deferred<List<AudioPlayableItem>>? = if (wantBookan) async(threadPoolManager.probeIoDispatcher) {
                 runCatching { searchBookanAlbums(kw) }.getOrDefault(emptyList())
-            }
-            val kJob = async(threadPoolManager.probeIoDispatcher) {
+            } else null
+            val kJob: kotlinx.coroutines.Deferred<List<AudioPlayableItem>>? = if (wantKuwo) async(threadPoolManager.probeIoDispatcher) {
                 runCatching { searchKuwoTracks("$kw 有声", AudioSourceKind.AUDIOBOOK) }.getOrDefault(emptyList())
-            }
-            (bJob.await() + kJob.await())
+            } else null
+            (bJob?.await().orEmpty() + kJob?.await().orEmpty())
         } else {
-            searchMusicAggregated(kw)
+            searchMusicAggregated(kw, providerFilter)
         }
     }
 
@@ -513,8 +549,12 @@ class AudioMediaEngine(
 
     suspend fun resolvePlayableStreamUrl(item: AudioPlayableItem): String? =
         withContext(threadPoolManager.probeIoDispatcher) {
+            // 若本地已下载缓存，直接返回 file:// 本地离线路径（零流量秒播！）
+            getOfflineMusicLocalUri(item.id)?.let { return@withContext it }
+
             if (item.streamUrl.startsWith("http://", ignoreCase = true) ||
-                item.streamUrl.startsWith("https://", ignoreCase = true)
+                item.streamUrl.startsWith("https://", ignoreCase = true) ||
+                item.streamUrl.startsWith("file://", ignoreCase = true)
             ) {
                 return@withContext item.streamUrl
             }
@@ -524,6 +564,163 @@ class AudioMediaEngine(
                 else -> null
             }
         }
+
+    /**
+     * 获取当前歌曲/有声书的同步 LRC 歌词（优先读取本地离线伴随 .lrc，否则级联在线查询）
+     */
+    suspend fun fetchTrackLyrics(track: AudioPlayableItem): LyricsPayload? =
+        withContext(threadPoolManager.probeIoDispatcher) {
+            if (track.kind == AudioSourceKind.AUDIOBOOK) return@withContext null
+            readOfflineLrcPayload(track.id)?.let { return@withContext it }
+            MusicLyricsEngine.fetchLyrics(track, httpClient)
+        }
+
+    /**
+     * 下载单曲音频（MP3/M4A）并自动同步保存标准 `.lrc` 歌词文件至本地音乐库
+     */
+    suspend fun downloadMusicTrackWithLyrics(
+        track: AudioPlayableItem,
+        onProgress: (MusicDownloadProgress) -> Unit
+    ): OfflineMusicRecord = withContext(threadPoolManager.probeIoDispatcher) {
+        onProgress(
+            MusicDownloadProgress(
+                running = true,
+                trackId = track.id,
+                trackTitle = track.title,
+                statusText = "正在解析《${track.title}》高清直链音频流..."
+            )
+        )
+        val onlineUrl = when {
+            track.streamUrl.startsWith("http", ignoreCase = true) -> track.streamUrl
+            track.providerId == PROVIDER_KUWO -> resolveKuwoMp3Url(track.sourceId)
+            track.providerId == PROVIDER_GDSTUDIO -> resolveGdStudioUrl(track.sourceId)
+            else -> null
+        } ?: throw IllegalStateException("未能解析《${track.title}》下载直链，请尝试酷我或云音聚合曲目")
+
+        onProgress(
+            MusicDownloadProgress(
+                running = true,
+                trackId = track.id,
+                trackTitle = track.title,
+                statusText = "正在高速拉取《${track.title}》音频文件与 LRC 歌词..."
+            )
+        )
+
+        val audioResp = httpClient.fetch(
+            rawUrl = onlineUrl,
+            connectTimeoutMs = 6000L,
+            readTimeoutMs = 25000L,
+            headers = mapOf("User-Agent" to CHROME_UA),
+            maxResponseBytes = 32 * 1024 * 1024
+        )
+        if (!audioResp.ok || audioResp.bodyBytes.size < 4096) {
+            throw IllegalStateException(audioResp.error.ifBlank { "音频流下载失败或受限于版权防盗链" })
+        }
+
+        val ext = when {
+            onlineUrl.lowercase(Locale.ROOT).contains(".m4a") || onlineUrl.lowercase(Locale.ROOT).contains(".aac") -> "m4a"
+            onlineUrl.lowercase(Locale.ROOT).contains(".flac") -> "flac"
+            else -> "mp3"
+        }
+        val safeStem = track.id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val audioFileName = "music_${safeStem}.$ext"
+        val lrcPayload = runCatching { MusicLyricsEngine.fetchLyrics(track, httpClient) }.getOrNull()
+        val lrcFileName = if (lrcPayload != null && lrcPayload.lines.isNotEmpty()) "music_${safeStem}.lrc" else ""
+
+        val record = OfflineMusicRecord(
+            track = track,
+            audioFileName = audioFileName,
+            lrcFileName = lrcFileName,
+            sizeBytes = audioResp.bodyBytes.size.toLong(),
+            savedAtMs = System.currentTimeMillis()
+        )
+
+        synchronized(offlineMusicLock) {
+            offlineMusicDir.mkdirs()
+            val audioFile = File(offlineMusicDir, audioFileName)
+            audioFile.writeBytes(audioResp.bodyBytes)
+            if (lrcFileName.isNotEmpty() && lrcPayload != null) {
+                val stdLrc = MusicLyricsEngine.formatToStandardLrc(lrcPayload, track.title, track.artistOrAuthor)
+                File(offlineMusicDir, lrcFileName).writeText(stdLrc, StandardCharsets.UTF_8)
+            }
+            val next = listOf(record) + loadOfflineMusicIndexLocked().filterNot { it.track.id == track.id }
+            saveOfflineMusicIndexLocked(next)
+        }
+
+        onProgress(
+            MusicDownloadProgress(
+                running = false,
+                trackId = track.id,
+                trackTitle = track.title,
+                downloadedBytes = record.sizeBytes,
+                totalBytes = record.sizeBytes,
+                statusText = "✅《${track.title}》下载完成 (${record.sizeBytes / 1024}KB${if (lrcFileName.isNotEmpty()) " + 含LRC歌词" else ""})"
+            )
+        )
+        record
+    }
+
+    fun getOfflineMusicRecords(): List<OfflineMusicRecord> = synchronized(offlineMusicLock) {
+        loadOfflineMusicIndexLocked().filter { File(offlineMusicDir, it.audioFileName).exists() }
+    }
+
+    fun isMusicDownloaded(trackId: String): Boolean = synchronized(offlineMusicLock) {
+        val rec = loadOfflineMusicIndexLocked().firstOrNull { it.track.id == trackId } ?: return@synchronized false
+        File(offlineMusicDir, rec.audioFileName).exists()
+    }
+
+    fun getOfflineMusicLocalUri(trackId: String): String? = synchronized(offlineMusicLock) {
+        val rec = loadOfflineMusicIndexLocked().firstOrNull { it.track.id == trackId } ?: return@synchronized null
+        val file = File(offlineMusicDir, rec.audioFileName)
+        if (file.exists()) file.toURI().toString() else null
+    }
+
+    fun readOfflineMusicBytes(trackId: String): Pair<ByteArray, String>? = synchronized(offlineMusicLock) {
+        val rec = loadOfflineMusicIndexLocked().firstOrNull { it.track.id == trackId } ?: return@synchronized null
+        val file = File(offlineMusicDir, rec.audioFileName)
+        if (!file.exists()) return@synchronized null
+        val ext = rec.audioFileName.substringAfterLast('.', "mp3")
+        file.readBytes() to ext
+    }
+
+    fun readOfflineLrcText(trackId: String): String? = synchronized(offlineMusicLock) {
+        val rec = loadOfflineMusicIndexLocked().firstOrNull { it.track.id == trackId } ?: return@synchronized null
+        if (rec.lrcFileName.isBlank()) return@synchronized null
+        val f = File(offlineMusicDir, rec.lrcFileName)
+        if (f.exists()) f.readText(StandardCharsets.UTF_8) else null
+    }
+
+    private fun readOfflineLrcPayload(trackId: String): LyricsPayload? {
+        val txt = readOfflineLrcText(trackId) ?: return null
+        return MusicLyricsEngine.parseLrcText(txt, trackId = trackId, sourceLabel = "本地离线LRC")
+    }
+
+    fun deleteOfflineMusic(trackId: String): List<OfflineMusicRecord> = synchronized(offlineMusicLock) {
+        val cur = loadOfflineMusicIndexLocked()
+        cur.firstOrNull { it.track.id == trackId }?.let { rec ->
+            runCatching { File(offlineMusicDir, rec.audioFileName).delete() }
+            if (rec.lrcFileName.isNotBlank()) {
+                runCatching { File(offlineMusicDir, rec.lrcFileName).delete() }
+            }
+        }
+        val next = cur.filterNot { it.track.id == trackId }
+        saveOfflineMusicIndexLocked(next)
+        next
+    }
+
+    private fun loadOfflineMusicIndexLocked(): List<OfflineMusicRecord> {
+        if (!offlineMusicIndexFile.exists()) return emptyList()
+        return runCatching {
+            json.decodeFromString(OfflineMusicIndexPayload.serializer(), offlineMusicIndexFile.readText(StandardCharsets.UTF_8)).records
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveOfflineMusicIndexLocked(records: List<OfflineMusicRecord>) {
+        runCatching {
+            offlineMusicDir.mkdirs()
+            offlineMusicIndexFile.writeText(prettyJson.encodeToString(OfflineMusicIndexPayload(records)), StandardCharsets.UTF_8)
+        }
+    }
 
     /* ---------- 博看有声图书馆实现 ---------- */
 
@@ -581,18 +778,26 @@ class AudioMediaEngine(
 
     /* ---------- 酷我直链 + GDStudio + iTunes 聚合音乐实现 ---------- */
 
-    private suspend fun searchMusicAggregated(keyword: String): List<AudioPlayableItem> = coroutineScope {
-        val kwJob = async(threadPoolManager.probeIoDispatcher) {
+    private suspend fun searchMusicAggregated(
+        keyword: String,
+        providerFilter: String = PROVIDER_ALL
+    ): List<AudioPlayableItem> = coroutineScope {
+        val wantKw = providerFilter == PROVIDER_ALL || providerFilter == PROVIDER_KUWO
+        val wantGd = providerFilter == PROVIDER_ALL || providerFilter == PROVIDER_GDSTUDIO
+        val wantIt = providerFilter == PROVIDER_ALL || providerFilter == PROVIDER_ITUNES
+
+        val kwJob: kotlinx.coroutines.Deferred<List<AudioPlayableItem>>? = if (wantKw) async(threadPoolManager.probeIoDispatcher) {
             runCatching { searchKuwoTracks(keyword, AudioSourceKind.MUSIC) }.getOrDefault(emptyList())
-        }
-        val gdJob = async(threadPoolManager.probeIoDispatcher) {
+        } else null
+        val gdJob: kotlinx.coroutines.Deferred<List<AudioPlayableItem>>? = if (wantGd) async(threadPoolManager.probeIoDispatcher) {
             runCatching { searchGdStudioTracks(keyword) }.getOrDefault(emptyList())
-        }
-        val itJob = async(threadPoolManager.probeIoDispatcher) {
+        } else null
+        val itJob: kotlinx.coroutines.Deferred<List<AudioPlayableItem>>? = if (wantIt) async(threadPoolManager.probeIoDispatcher) {
             runCatching { searchItunesTracks(keyword) }.getOrDefault(emptyList())
-        }
+        } else null
+
         val combined = ArrayList<AudioPlayableItem>()
-        val lists = listOf(kwJob.await(), gdJob.await(), itJob.await())
+        val lists = listOfNotNull(kwJob?.await(), gdJob?.await(), itJob?.await())
         val maxLen = lists.maxOfOrNull { it.size } ?: 0
         for (i in 0 until maxLen) {
             for (l in lists) {

@@ -1,5 +1,6 @@
 package com.ysc.helper.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -79,7 +80,8 @@ fun ComicScreen(
     onExportYiciyuanFile: () -> Unit,
     onCopyLegadoJson: () -> Unit,
     onExportLegadoFile: () -> Unit,
-    onCopyText: (String) -> Unit
+    onCopyText: (String) -> Unit,
+    collapseUpperControls: Boolean = false
 ) {
     val allItems = snapshot?.items.orEmpty()
     val yiciOkCount = remember(allItems) {
@@ -107,14 +109,16 @@ fun ComicScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(10.dp))
+        AnimatedVisibility(visible = !collapseUpperControls) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(modifier = Modifier.height(6.dp))
 
-        // 1. 顶部操作与实时进度面板
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
+                // 1. 顶部操作与实时进度面板
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -282,6 +286,8 @@ fun ComicScreen(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         )
+            }
+        }
 
         Row(
             modifier = Modifier

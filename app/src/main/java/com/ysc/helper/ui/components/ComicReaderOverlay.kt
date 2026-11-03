@@ -16,10 +16,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,11 +48,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.ysc.helper.model.ComicChapterItem
+import com.ysc.helper.model.ComicLoadedChapterBlock
 import com.ysc.helper.model.ComicReaderSession
+import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusOkGreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -163,8 +170,28 @@ fun AsyncRefererImage(
     }
 }
 
+private sealed class ComicStreamEntry(val itemKey: String) {
+    data class ChapterBanner(
+        val chapter: ComicChapterItem,
+        val pageCount: Int
+    ) : ComicStreamEntry("banner:${chapter.chapterId}")
+
+    data class PageImage(
+        val chapter: ComicChapterItem,
+        val pageIndexInChapter: Int,
+        val totalPagesInChapter: Int,
+        val imageUrl: String,
+        val referer: String,
+        val userAgent: String
+    ) : ComicStreamEntry("img:${chapter.chapterId}:$pageIndexInChapter:$imageUrl")
+}
+
 /**
- * V5.0 全屏沉浸式竖屏条漫阅读器（支持上下话无缝切换、目录抽屉、收藏同步与防盗链高清图加载）
+ * V5.1 全屏沉浸式竖屏条漫连续阅读器（Requirement 1）：
+ * 1. 当前话尚未看完（距离底部 ≤ 5 张图）时，后台自动提前预加载下一话图页序列并预热首屏图片进 24MB LRU 缓存；
+ * 2. 自动无缝把下一话拼接到连续阅读流末尾，滑到底直接丝滑进入下一话，零打断；
+ * 3. 页内滑动时同时提前 3 页预拉取后续图片字节；
+ * 4. 内置硬件级屏幕亮度无级调节 + 夜间超暗滤镜叠层。
  */
 @Composable
 fun ComicReaderOverlay(
@@ -174,16 +201,98 @@ fun ComicReaderOverlay(
     onToggleFavorite: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
+    onPreloadAndAppendNextChapter: () -> Unit,
+    onChapterViewportChanged: (ComicChapterItem) -> Unit,
     onSelectChapter: (ComicChapterItem) -> Unit,
     onDismiss: () -> Unit
 ) {
     BackHandler(onBack = onDismiss)
     var showTocDialog by remember { mutableStateOf(false) }
-    var showBars by remember { mutableStateOf(true) }
+    var showBars by remember { mutableStateOf(false) }
+    var showBrightnessRow by remember { mutableStateOf(false) }
+    var followSystemBrightness by rememberSaveable { mutableStateOf(true) }
+    var customBrightness by rememberSaveable { mutableFloatStateOf(0.65f) }
+
+    ApplyReaderWindowBrightness(
+        followSystem = followSystemBrightness,
+        brightness = customBrightness
+    )
+
     val listState = rememberLazyListState()
 
-    LaunchedEffect(session.currentChapter.chapterId) {
+    val effectiveBlocks = remember(session.loadedBlocks, session.currentChapter, session.pageSet) {
+        session.loadedBlocks.ifEmpty {
+            if (session.pageSet.imageUrls.isNotEmpty()) {
+                listOf(ComicLoadedChapterBlock(session.currentChapter, session.pageSet))
+            } else emptyList()
+        }
+    }
+
+    val streamEntries = remember(effectiveBlocks) {
+        val out = ArrayList<ComicStreamEntry>(effectiveBlocks.sumOf { it.pageSet.imageUrls.size + 1 })
+        for (blk in effectiveBlocks) {
+            val urls = blk.pageSet.imageUrls
+            out.add(ComicStreamEntry.ChapterBanner(blk.chapter, urls.size))
+            urls.forEachIndexed { idx, u ->
+                out.add(
+                    ComicStreamEntry.PageImage(
+                        chapter = blk.chapter,
+                        pageIndexInChapter = idx,
+                        totalPagesInChapter = urls.size,
+                        imageUrl = u,
+                        referer = blk.pageSet.referer,
+                        userAgent = blk.pageSet.userAgent
+                    )
+                )
+            }
+        }
+        out
+    }
+
+    // 当用户主动跳选新起始话（loadedBlocks 重置为单话）时回到顶部
+    val rootFirstChapterId = effectiveBlocks.firstOrNull()?.chapter?.chapterId ?: session.currentChapter.chapterId
+    LaunchedEffect(rootFirstChapterId) {
         listState.scrollToItem(0)
+    }
+
+    val firstVisibleIdx by remember { derivedStateOf { listState.firstVisibleItemIndex } }
+    val lastVisibleIdx by remember {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+    }
+
+    // 1. 当前页向后 3 张图提前预取进 LRU 内存池（看图零转圈）
+    LaunchedEffect(lastVisibleIdx, streamEntries.size) {
+        if (streamEntries.isEmpty()) return@LaunchedEffect
+        val start = (lastVisibleIdx + 1).coerceAtLeast(0)
+        val end = (lastVisibleIdx + 4).coerceAtMost(streamEntries.lastIndex)
+        for (i in start..end) {
+            val entry = streamEntries.getOrNull(i) as? ComicStreamEntry.PageImage ?: continue
+            runCatching { fetchImageBytes(entry.imageUrl, entry.referer, entry.userAgent) }
+        }
+    }
+
+    // 2. 看完之前提前加载并自动无缝续接下一话（距离当前已加载流末尾 ≤ 5 项即触发！）
+    LaunchedEffect(lastVisibleIdx, streamEntries.size, session.preloadingNext) {
+        if (streamEntries.isNotEmpty() && !session.preloadingNext) {
+            val remaining = streamEntries.lastIndex - lastVisibleIdx
+            if (remaining <= 5) {
+                onPreloadAndAppendNextChapter()
+            }
+        }
+    }
+
+    // 3. 实时同步当前视口所在话数与页码进度
+    val currentVisibleEntry = streamEntries.getOrNull(firstVisibleIdx.coerceIn(0, (streamEntries.size - 1).coerceAtLeast(0)))
+    val visibleChapter = when (currentVisibleEntry) {
+        is ComicStreamEntry.ChapterBanner -> currentVisibleEntry.chapter
+        is ComicStreamEntry.PageImage -> currentVisibleEntry.chapter
+        null -> session.currentChapter
+    }
+
+    LaunchedEffect(visibleChapter.chapterId) {
+        if (visibleChapter.chapterId != session.currentChapter.chapterId) {
+            onChapterViewportChanged(visibleChapter)
+        }
     }
 
     Surface(
@@ -192,7 +301,7 @@ fun ComicReaderOverlay(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             when {
-                session.loading -> {
+                session.loading && streamEntries.isEmpty() -> {
                     Column(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalAlignment = Alignment.CenterHorizontally
@@ -206,7 +315,7 @@ fun ComicReaderOverlay(
                         )
                     }
                 }
-                session.pageSet.imageUrls.isEmpty() -> {
+                streamEntries.isEmpty() -> {
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -231,40 +340,101 @@ fun ComicReaderOverlay(
                         modifier = Modifier
                             .fillMaxSize()
                             .clickable { showBars = !showBars },
-                        contentPadding = PaddingValues(top = 56.dp, bottom = 72.dp)
+                        contentPadding = PaddingValues(top = 24.dp, bottom = 64.dp)
                     ) {
                         itemsIndexed(
-                            items = session.pageSet.imageUrls,
-                            key = { idx, url -> "$idx|$url" }
-                        ) { _, imgUrl ->
-                            AsyncRefererImage(
-                                imageUrl = imgUrl,
-                                referer = session.pageSet.referer,
-                                userAgent = session.pageSet.userAgent,
-                                fetchBytes = fetchImageBytes,
-                                isComicPage = true
-                            )
+                            items = streamEntries,
+                            key = { _, item -> item.itemKey }
+                        ) { _, entry ->
+                            when (entry) {
+                                is ComicStreamEntry.ChapterBanner -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Color(0xFF111827))
+                                            .padding(vertical = 10.dp, horizontal = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "—— ${entry.chapter.title}（共 ${entry.pageCount} 页）——",
+                                            color = StatusOkGreen,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                is ComicStreamEntry.PageImage -> {
+                                    AsyncRefererImage(
+                                        imageUrl = entry.imageUrl,
+                                        referer = entry.referer,
+                                        userAgent = entry.userAgent,
+                                        fetchBytes = fetchImageBytes,
+                                        isComicPage = true
+                                    )
+                                }
+                            }
                         }
-                        item {
-                            Row(
+
+                        item(key = "stream_footer_status") {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 20.dp, horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly
+                                    .padding(vertical = 22.dp, horizontal = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                OutlinedButton(onClick = onPrevChapter) {
-                                    Icon(Icons.Default.SkipPrevious, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("上一话")
-                                }
-                                Button(onClick = onNextChapter) {
-                                    Text("下一话")
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Icon(Icons.Default.SkipNext, contentDescription = null)
+                                if (session.preloadingNext) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = StatusOkGreen
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "正在自动预加载并续接下一话...",
+                                            color = StatusOkGreen,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceEvenly
+                                    ) {
+                                        OutlinedButton(onClick = onPrevChapter) {
+                                            Icon(Icons.Default.SkipPrevious, contentDescription = null)
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("上一话")
+                                        }
+                                        Button(onClick = onNextChapter) {
+                                            Text("手动下一话")
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Icon(Icons.Default.SkipNext, contentDescription = null)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            // 沉浸状态下右下角微型页码角标（不遮挡画面）
+            if (!showBars && streamEntries.isNotEmpty()) {
+                val pageInfoText = when (currentVisibleEntry) {
+                    is ComicStreamEntry.PageImage ->
+                        "${currentVisibleEntry.chapter.title} · ${currentVisibleEntry.pageIndexInChapter + 1}/${currentVisibleEntry.totalPagesInChapter}"
+                    else -> visibleChapter.title
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 10.dp, bottom = 6.dp)
+                        .background(Color(0x990F172A), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(text = pageInfoText, color = Color.White.copy(alpha = 0.78f), fontSize = 10.sp)
                 }
             }
 
@@ -274,7 +444,7 @@ fun ComicReaderOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .background(Color(0xD90F172A))
+                        .background(Color(0xE60F172A))
                         .statusBarsPadding()
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -292,11 +462,18 @@ fun ComicReaderOverlay(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${session.currentChapter.title} · 共 ${session.pageSet.imageUrls.size} 页 (${session.comic.providerName})",
+                            text = "${visibleChapter.title} · 已连载缓存 ${effectiveBlocks.size} 话 (${session.comic.providerName})",
                             color = Color.White.copy(alpha = 0.72f),
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { showBrightnessRow = !showBrightnessRow }) {
+                        Icon(
+                            imageVector = Icons.Default.Brightness6,
+                            contentDescription = "亮度调节",
+                            tint = if (!followSystemBrightness) StatusOkGreen else Color.White
                         )
                     }
                     IconButton(onClick = onToggleFavorite) {
@@ -311,34 +488,67 @@ fun ComicReaderOverlay(
                     }
                 }
 
-                // 底部快捷切章栏
-                Row(
+                // 底部快捷切章 + 亮度调节抽屉栏
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .background(Color(0xD90F172A))
+                        .background(Color(0xEC0F172A))
                         .navigationBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = onPrevChapter) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = null, tint = Color.White)
-                        Text("上一话", color = Color.White, fontSize = 12.sp)
+                    if (showBrightnessRow) {
+                        ReaderBrightnessBar(
+                            followSystem = followSystemBrightness,
+                            brightness = customBrightness,
+                            tintColor = Color.White,
+                            onToggleFollowSystem = { followSystemBrightness = it },
+                            onBrightnessChange = { customBrightness = it }
+                        )
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+                    } else {
+                        ReaderBrightnessBar(
+                            followSystem = followSystemBrightness,
+                            brightness = customBrightness,
+                            tintColor = Color.White,
+                            onToggleFollowSystem = { followSystemBrightness = it },
+                            onBrightnessChange = { customBrightness = it }
+                        )
                     }
-                    val curPage = (listState.firstVisibleItemIndex + 1).coerceAtMost(session.pageSet.imageUrls.size.coerceAtLeast(1))
-                    Text(
-                        text = if (session.pageSet.imageUrls.isNotEmpty()) "第 $curPage / ${session.pageSet.imageUrls.size} 页" else "加载中",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    TextButton(onClick = onNextChapter) {
-                        Text("下一话", color = StatusOkGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Icon(Icons.Default.SkipNext, contentDescription = null, tint = StatusOkGreen)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onPrevChapter) {
+                            Icon(Icons.Default.SkipPrevious, contentDescription = null, tint = Color.White)
+                            Text("上一话", color = Color.White, fontSize = 12.sp)
+                        }
+                        val pageDesc = when (currentVisibleEntry) {
+                            is ComicStreamEntry.PageImage ->
+                                "第 ${currentVisibleEntry.pageIndexInChapter + 1}/${currentVisibleEntry.totalPagesInChapter} 页 · 自动连载已开启"
+                            else -> "点击屏幕隐藏工具栏"
+                        }
+                        Text(
+                            text = pageDesc,
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TextButton(onClick = onNextChapter) {
+                            Text("下一话", color = StatusOkGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Icon(Icons.Default.SkipNext, contentDescription = null, tint = StatusOkGreen)
+                        }
                     }
                 }
             }
+
+            // 超暗护眼软件遮罩叠层
+            ReaderSoftwareDimVeil(
+                followSystem = followSystemBrightness,
+                brightness = customBrightness
+            )
         }
     }
 
@@ -348,7 +558,7 @@ fun ComicReaderOverlay(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 520.dp)
+                    .heightIn(max = 540.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
@@ -359,7 +569,7 @@ fun ComicReaderOverlay(
                     Spacer(modifier = Modifier.height(8.dp))
                     LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
                         itemsIndexed(session.chapters) { _, ch ->
-                            val active = ch.chapterId == session.currentChapter.chapterId
+                            val active = ch.chapterId == visibleChapter.chapterId
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -373,11 +583,11 @@ fun ComicReaderOverlay(
                                 Text(
                                     text = ch.title,
                                     fontSize = 13.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Normal,
+                                    color = if (active) PrimaryBlue else MaterialTheme.colorScheme.onSurface
                                 )
                                 if (active) {
-                                    Text("当前阅读", fontSize = 11.sp, color = StatusOkGreen)
+                                    Text("当前阅读", fontSize = 11.sp, color = StatusOkGreen, fontWeight = FontWeight.Bold)
                                 }
                             }
                         }

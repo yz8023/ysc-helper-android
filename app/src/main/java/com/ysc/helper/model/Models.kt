@@ -683,16 +683,23 @@ data class ComicPageSet(
     val userAgent: String = ""
 )
 
+data class ComicLoadedChapterBlock(
+    val chapter: ComicChapterItem,
+    val pageSet: ComicPageSet
+)
+
 data class ComicReaderSession(
     val comic: ComicBookItem,
     val chapters: List<ComicChapterItem>,
     val currentChapter: ComicChapterItem,
     val pageSet: ComicPageSet = ComicPageSet(emptyList()),
+    val loadedBlocks: List<ComicLoadedChapterBlock> = emptyList(),
+    val preloadingNext: Boolean = false,
     val loading: Boolean = false,
     val error: String = ""
 )
 
-/* ---------- 2. 小说源抓取 + 小说搜读 + 多线程整本下载模型 ---------- */
+/* ---------- 2. 小说源抓取 + 小说搜读 + 多线程整本下载 + 广告检测模型 ---------- */
 
 @Serializable
 data class NovelSourceItem(
@@ -703,6 +710,7 @@ data class NovelSourceItem(
     val normalizedUrl: String,
     val available: Boolean = false,
     val latencyMs: Long = 0L,
+    val isAdultGroup: Boolean = false,
     val searchUrlRule: String = "",
     val rawJsonText: String = "",
     val errorNote: String = ""
@@ -715,7 +723,17 @@ data class NovelScanSnapshot(
     val totalDiscovered: Int = 0,
     val availableCount: Int = 0,
     val filteredAdultCount: Int = 0,
+    val adultGroupCount: Int = 0,
     val items: List<NovelSourceItem> = emptyList()
+)
+
+data class ReadableSourceOption(
+    val providerId: String,
+    val name: String,
+    val group: String = "",
+    val isBuiltIn: Boolean = false,
+    val isAdult: Boolean = false,
+    val latencyMs: Long = 0L
 )
 
 @Serializable
@@ -730,7 +748,8 @@ data class NovelBookItem(
     val category: String = "小说",
     val wordCountText: String = "",
     val intro: String = "",
-    val latestChapter: String = ""
+    val latestChapter: String = "",
+    val isAdult: Boolean = false
 )
 
 @Serializable
@@ -763,17 +782,87 @@ data class NovelDownloadProgress(
         get() = if (totalChapters > 0) (completedChapters.toFloat() / totalChapters.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+@Serializable
+data class NovelExactProgress(
+    val chapterIndex: Int = 0,
+    val chapterTitle: String = "",
+    val charOffset: Int = 0,
+    val pageIndex: Int = 0,
+    val scrollItemIndex: Int = 0,
+    val scrollItemOffset: Int = 0,
+    val updatedAtMs: Long = 0L
+)
+
+data class NovelLoadedChapterBlock(
+    val chapter: NovelChapterItem,
+    val contentText: String,
+    val fromOfflineCache: Boolean = false
+)
+
 data class NovelReaderSession(
     val book: NovelBookItem,
     val chapters: List<NovelChapterItem>,
     val currentChapter: NovelChapterItem,
     val contentText: String = "",
+    val loadedBlocks: List<NovelLoadedChapterBlock> = emptyList(),
+    val preloadedNextChapter: NovelLoadedChapterBlock? = null,
+    val preloadedPrevChapter: NovelLoadedChapterBlock? = null,
+    val initialCharOffset: Int = 0,
+    val initialPageIndex: Int = 0,
+    val initialScrollIndex: Int = 0,
+    val initialScrollOffset: Int = 0,
+    val highlightSnippet: String = "",
+    val preloadingNext: Boolean = false,
     val loading: Boolean = false,
     val error: String = "",
     val fromOfflineCache: Boolean = false
 )
 
-/* ---------- 3. 音乐源 / 听书源 / 悟道者弹幕库 / 在线音频试听模型 ---------- */
+enum class NovelAdCategory(val label: String) {
+    ADULT_GAMBLING_SPAM("🚨 疑似涉黄/黑产网址"),
+    EXTERNAL_URL_CONTACT("🔗 站外引流网址/群号"),
+    PIRATE_SITE_WATERMARK("📢 盗版站水印/求票广告"),
+    CROSS_CHAPTER_REPEAT("🔁 跨章节高频植入广告")
+}
+
+enum class NovelAdSeverity(val label: String, val rank: Int) {
+    HIGH("高危", 3),
+    MEDIUM("中危", 2),
+    LOW("低危", 1)
+}
+
+data class NovelAdOccurrence(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val paragraphIndex: Int,
+    val charOffsetInChapter: Int,
+    val matchedText: String,
+    val contextSnippet: String
+)
+
+data class MergedNovelAdGroup(
+    val groupId: String,
+    val category: NovelAdCategory,
+    val severity: NovelAdSeverity,
+    val normalizedSignature: String,
+    val sampleText: String,
+    val occurrenceCount: Int,
+    val occurrences: List<NovelAdOccurrence>
+)
+
+data class NovelAdInspectionReport(
+    val book: NovelBookItem,
+    val scannedChapterCount: Int,
+    val totalOccurrenceCount: Int,
+    val mergedGroups: List<MergedNovelAdGroup>,
+    val adultHitCount: Int,
+    val urlHitCount: Int,
+    val watermarkHitCount: Int,
+    val repeatHitCount: Int,
+    val inspectedAtMs: Long = System.currentTimeMillis()
+)
+
+/* ---------- 3. 音乐源 / 听书源 / 悟道者弹幕库 / 在线音乐播放下载与LRC歌词模型 ---------- */
 
 @Serializable
 enum class AudioSourceKind(val label: String) {
@@ -830,10 +919,60 @@ data class AudioPlayableItem(
     val remark: String = ""
 )
 
+@Serializable
+data class LyricLine(
+    val timeMs: Long,
+    val text: String,
+    val translationText: String = ""
+)
+
+@Serializable
+data class LyricsPayload(
+    val trackId: String,
+    val sourceLabel: String = "",
+    val synced: Boolean = true,
+    val lines: List<LyricLine> = emptyList(),
+    val rawLrc: String = ""
+)
+
+enum class MusicPlayMode(val label: String) {
+    SEQUENCE("列表循环"),
+    REPEAT_ONE("单曲循环"),
+    SHUFFLE("随机播放")
+}
+
+@Serializable
+data class OfflineMusicRecord(
+    val track: AudioPlayableItem,
+    val audioFileName: String,
+    val lrcFileName: String = "",
+    val sizeBytes: Long = 0L,
+    val savedAtMs: Long = System.currentTimeMillis()
+)
+
+data class MusicDownloadProgress(
+    val running: Boolean = false,
+    val trackId: String = "",
+    val trackTitle: String = "",
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val statusText: String = "",
+    val error: String = ""
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
 data class AudioPlaybackSession(
     val queue: List<AudioPlayableItem>,
     val currentTrack: AudioPlayableItem,
     val resolvedStreamUrl: String = "",
+    val lyrics: LyricsPayload? = null,
+    val loadingLyrics: Boolean = false,
+    val expandedPlayer: Boolean = false,
+    val playMode: MusicPlayMode = MusicPlayMode.SEQUENCE,
+    val isLocalOfflineFile: Boolean = false,
+    val downloadingTrack: Boolean = false,
     val resolving: Boolean = false,
     val error: String = ""
 )

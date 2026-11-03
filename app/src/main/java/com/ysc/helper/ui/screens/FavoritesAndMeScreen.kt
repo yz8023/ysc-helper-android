@@ -27,8 +27,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -64,11 +66,15 @@ import com.ysc.helper.model.GlobalFavoriteItem
 import com.ysc.helper.model.GlobalFavoritesStatistics
 import com.ysc.helper.model.LanShareState
 import com.ysc.helper.model.MeSubTab
+import com.ysc.helper.model.NovelAdInspectionReport
+import com.ysc.helper.model.NovelAdOccurrence
 import com.ysc.helper.model.NovelBookItem
+import com.ysc.helper.model.OfflineMusicRecord
 import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RuntimeLogEntry
 import com.ysc.helper.model.ThreadPoolTelemetry
+import com.ysc.helper.ui.components.NovelAdInspectionDialog
 import com.ysc.helper.ui.components.ThreadPoolMonitorCard
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.PrimaryBlue
@@ -99,13 +105,24 @@ fun FavoritesAndMeScreen(
     onRemoveFavoriteItem: (GlobalFavoriteItem) -> Unit,
     onClearAllFavorites: () -> Unit,
     onExportFavoritesBackup: () -> Unit,
-    // 离线书架
+    // 离线书架 + 离线音乐库 + 广告/涉黄网址检测
     offlineNovels: List<OfflineNovelRecord>,
+    offlineMusicList: List<OfflineMusicRecord>,
+    adInspectionReport: NovelAdInspectionReport?,
+    inspectingNovelAds: Boolean,
     onReadOfflineNovel: (NovelBookItem) -> Unit,
+    onInspectOfflineNovelAds: (String) -> Unit,
+    onJumpToNovelAdOccurrence: (NovelBookItem, NovelAdOccurrence) -> Unit,
+    onStripOfflineNovelAds: (String, Set<String>) -> Unit,
+    onDismissAdInspectionReport: () -> Unit,
     onExportOfflineNovelTxt: (String) -> Unit,
     onDeleteOfflineNovel: (String) -> Unit,
-    // 扫描历史
+    onPlayOfflineMusic: (OfflineMusicRecord, List<OfflineMusicRecord>) -> Unit,
+    onExportOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onDeleteOfflineMusic: (OfflineMusicRecord) -> Unit,
+    // 扫描历史（全 7 类完整快照）
     historyItems: List<ScanHistoryEntity>,
+    loadSnapshotItems: suspend (ScanHistoryEntity) -> List<Triple<String, String, Boolean>>,
     onRestoreHistory: (ScanHistoryEntity) -> Unit,
     onDeleteHistory: (Long) -> Unit,
     onClearAllHistory: () -> Unit,
@@ -138,7 +155,8 @@ fun FavoritesAndMeScreen(
                 }
                 val label = when (tab) {
                     MeSubTab.GLOBAL_FAVORITES -> "${tab.title}(${stats.totalCount})"
-                    MeSubTab.OFFLINE_SHELF -> "${tab.title}(${offlineNovels.size})"
+                    MeSubTab.OFFLINE_SHELF -> "${tab.title}(${offlineNovels.size + offlineMusicList.size})"
+                    MeSubTab.SCAN_HISTORY -> "${tab.title}(${historyItems.size})"
                     else -> tab.title
                 }
                 FilterChip(
@@ -173,13 +191,21 @@ fun FavoritesAndMeScreen(
 
                 MeSubTab.OFFLINE_SHELF -> OfflineNovelShelfPanel(
                     records = offlineNovels,
+                    offlineMusic = offlineMusicList,
+                    inspectingAds = inspectingNovelAds,
                     onReadNovel = onReadOfflineNovel,
+                    onInspectAds = onInspectOfflineNovelAds,
                     onExportTxt = onExportOfflineNovelTxt,
-                    onDelete = onDeleteOfflineNovel
+                    onDeleteNovel = onDeleteOfflineNovel,
+                    onPlayOfflineMusic = { m -> onPlayOfflineMusic(m, offlineMusicList) },
+                    onExportOfflineMusic = onExportOfflineMusic,
+                    onDeleteOfflineMusic = onDeleteOfflineMusic
                 )
 
                 MeSubTab.SCAN_HISTORY -> HistoryScreen(
                     historyItems = historyItems,
+                    loadSnapshotItems = loadSnapshotItems,
+                    onCopyText = onCopyUrl,
                     onRestore = onRestoreHistory,
                     onDelete = onDeleteHistory,
                     onClearAll = onClearAllHistory
@@ -197,6 +223,19 @@ fun FavoritesAndMeScreen(
                 )
             }
         }
+    }
+
+    if (adInspectionReport != null) {
+        NovelAdInspectionDialog(
+            report = adInspectionReport,
+            onJumpToOccurrence = { occ ->
+                onJumpToNovelAdOccurrence(adInspectionReport.book, occ)
+            },
+            onStripSelectedAds = { snippets ->
+                onStripOfflineNovelAds(adInspectionReport.book.id, snippets)
+            },
+            onDismiss = onDismissAdInspectionReport
+        )
     }
 }
 
@@ -429,14 +468,20 @@ private fun StatMiniTile(
 @Composable
 private fun OfflineNovelShelfPanel(
     records: List<OfflineNovelRecord>,
+    offlineMusic: List<OfflineMusicRecord>,
+    inspectingAds: Boolean,
     onReadNovel: (NovelBookItem) -> Unit,
+    onInspectAds: (String) -> Unit,
     onExportTxt: (String) -> Unit,
-    onDelete: (String) -> Unit
+    onDeleteNovel: (String) -> Unit,
+    onPlayOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onExportOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onDeleteOfflineMusic: (OfflineMusicRecord) -> Unit
 ) {
-    if (records.isEmpty()) {
+    if (records.isEmpty() && offlineMusic.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
-                text = "暂无离线缓存的小说，前往「书漫阁 -> 读小说」点击任意书籍的「下载整本」即可永久离线畅读并导出 .txt",
+                text = "暂无离线缓存内容\n• 前往「书漫阁 -> 读小说」可整本下载 TXT 并深度检测广告/涉黄网址\n• 前往「视听厅 -> 音乐」可下载 MP3/M4A 歌曲与同步 .lrc 歌词",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
             )
@@ -448,35 +493,116 @@ private fun OfflineNovelShelfPanel(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(vertical = 8.dp)
     ) {
-        items(records, key = { it.book.id }) { rec ->
-            Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+        if (records.isNotEmpty()) {
+            item(key = "hdr_novels") {
+                Text(
+                    text = "📚 已下载整本小说 (${records.size})",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 13.5.sp,
+                    color = PrimaryBlue
+                )
+            }
+            items(records, key = { "nov_${it.book.id}" }) { rec ->
+                Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("《${rec.book.title}》", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text(
+                                    text = "${rec.book.providerName} · 共 ${rec.chapterCount} 章 · 约 ${rec.totalChars / 10000} 万字",
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                )
+                            }
+                            IconButton(onClick = { onDeleteNovel(rec.book.id) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "删除缓存", tint = StatusBadRed)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = { onReadNovel(rec.book) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("📖 继续阅读", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = { onInspectAds(rec.book.id) },
+                                enabled = !inspectingAds,
+                                border = BorderStroke(1.dp, StatusBadRed.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusBadRed),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Icon(Icons.Default.Policy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("查广告/网址", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = { onExportTxt(rec.book.id) },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text("导出TXT", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (offlineMusic.isNotEmpty()) {
+            item(key = "hdr_music") {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "🎵 已离线下载音乐 (${offlineMusic.size} 首 · 含 LRC 歌词)",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 13.5.sp,
+                    color = StatusOkGreen
+                )
+            }
+            items(offlineMusic, key = { "mus_${it.track.id}" }) { track ->
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPlayOfflineMusic(track) }
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("《${rec.book.title}》", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Text(
-                            text = "${rec.book.providerName} · 共 ${rec.chapterCount} 章 · 约 ${rec.totalChars / 10000} 万字",
-                            fontSize = 11.5.sp,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                        )
-                    }
-                    Button(
-                        onClick = { onReadNovel(rec.book) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("离线读", fontSize = 11.5.sp)
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    OutlinedButton(
-                        onClick = { onExportTxt(rec.book.id) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Text("导出TXT", fontSize = 11.5.sp)
-                    }
-                    IconButton(onClick = { onDelete(rec.book.id) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "删除缓存", tint = StatusBadRed)
+                        Icon(Icons.Default.MusicNote, contentDescription = null, tint = StatusOkGreen)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(track.track.title, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val mb = "%.2fMB".format(track.sizeBytes / 1048576.0)
+                            val lrcBadge = if (track.lrcFileName.isNotBlank()) "含.lrc同步歌词" else "纯音频"
+                            Text(
+                                text = "${track.track.artistOrAuthor.ifBlank { "未知歌手" }} · $mb · $lrcBadge",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onExportOfflineMusic(track) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text("导出", fontSize = 11.sp)
+                        }
+                        IconButton(onClick = { onPlayOfflineMusic(track) }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "播放", tint = StatusOkGreen)
+                        }
+                        IconButton(onClick = { onDeleteOfflineMusic(track) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "删除", tint = StatusBadRed)
+                        }
                     }
                 }
             }

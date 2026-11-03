@@ -9,8 +9,14 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.ysc.helper.data.local.ScanHistoryDao
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.engine.MultiThreadProbeEngine
+import com.ysc.helper.model.AudioSourceKind
+import com.ysc.helper.model.AudioSourceSnapshot
+import com.ysc.helper.model.ComicScanSnapshot
+import com.ysc.helper.model.ComicSourceOrigin
+import com.ysc.helper.model.DanmuSourceItem
 import com.ysc.helper.model.ExportedUrlsConfig
 import com.ysc.helper.model.LiveScanSnapshot
+import com.ysc.helper.model.NovelScanSnapshot
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.ScanStatistics
@@ -34,7 +40,7 @@ class RepoScanRepository(
     private val historyDao: ScanHistoryDao
 ) {
     companion object {
-        private const val MAX_HISTORY_KEEP = 30
+        private const val MAX_HISTORY_KEEP = 80
         private val KEY_CONCURRENCY = intPreferencesKey("max_concurrency")
         private val KEY_SAMPLES = intPreferencesKey("speed_samples")
         private val KEY_HTTPS_ONLY = booleanPreferencesKey("https_only")
@@ -228,6 +234,235 @@ class RepoScanRepository(
             val snap = readSnapshotFile<LiveScanSnapshot>(entity.snapshotFileName) ?: return@withContext null
             entity to snap
         }
+
+    /**
+     * 持久化漫画源（COMIC_SCAN）扫描快照（含异次元与开源阅读双格式计数）
+     */
+    suspend fun saveComicSnapshot(snapshot: ComicScanSnapshot, cancelled: Boolean = false): Long =
+        withContext(Dispatchers.IO) {
+            val now = snapshot.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val fileName = "comic_${now}.json.gz"
+            writeGzipJson(File(snapshotsDir, fileName), snapshotJson.encodeToString(snapshot))
+            val yiciOk = snapshot.items.count { it.available && it.origin == ComicSourceOrigin.YICIYUAN }
+            val legOk = snapshot.items.count { it.available && it.origin == ComicSourceOrigin.LEGADO }
+            val avgLat = snapshot.items.filter { it.available && it.latencyMs > 0L }
+                .map { it.latencyMs }
+                .takeIf { it.isNotEmpty() }
+                ?.average()?.toLong()
+            val entity = ScanHistoryEntity(
+                recordType = ScanHistoryEntity.TYPE_COMIC,
+                timestamp = now,
+                durationMs = snapshot.durationMs,
+                topLevelTotal = snapshot.totalDiscovered,
+                totalNodesScanned = snapshot.items.size,
+                availableTotal = snapshot.availableCount,
+                availableSingles = yiciOk,
+                availableMultis = legOk,
+                exportableUniqueCount = snapshot.availableCount,
+                avgLatencyMs = avgLat,
+                cancelled = cancelled,
+                snapshotFileName = fileName
+            )
+            val id = historyDao.insert(entity)
+            pruneOverflowRecords()
+            id
+        }
+
+    /**
+     * 持久化小说源（NOVEL_SCAN）扫描快照（含成人书源专组独立统计）
+     */
+    suspend fun saveNovelSnapshot(snapshot: NovelScanSnapshot, cancelled: Boolean = false): Long =
+        withContext(Dispatchers.IO) {
+            val now = snapshot.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val fileName = "novel_${now}.json.gz"
+            writeGzipJson(File(snapshotsDir, fileName), snapshotJson.encodeToString(snapshot))
+            val avgLat = snapshot.items.filter { it.available && it.latencyMs > 0L }
+                .map { it.latencyMs }
+                .takeIf { it.isNotEmpty() }
+                ?.average()?.toLong()
+            val entity = ScanHistoryEntity(
+                recordType = ScanHistoryEntity.TYPE_NOVEL,
+                timestamp = now,
+                durationMs = snapshot.durationMs,
+                topLevelTotal = snapshot.totalDiscovered,
+                totalNodesScanned = snapshot.items.size,
+                availableTotal = snapshot.availableCount,
+                availableSingles = snapshot.items.count { it.available && !it.isAdultGroup },
+                availableMultis = snapshot.items.count { it.available && it.isAdultGroup },
+                exportableUniqueCount = snapshot.availableCount,
+                avgLatencyMs = avgLat,
+                cancelled = cancelled,
+                snapshotFileName = fileName
+            )
+            val id = historyDao.insert(entity)
+            pruneOverflowRecords()
+            id
+        }
+
+    /**
+     * 持久化音乐源（MUSIC_SCAN）或听书源（AUDIOBOOK_SCAN）扫描快照
+     */
+    suspend fun saveAudioSnapshot(
+        kind: AudioSourceKind,
+        snapshot: AudioSourceSnapshot,
+        cancelled: Boolean = false
+    ): Long = withContext(Dispatchers.IO) {
+        val now = snapshot.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val prefix = if (kind == AudioSourceKind.MUSIC) "music" else "audiobook"
+        val recType = if (kind == AudioSourceKind.MUSIC) ScanHistoryEntity.TYPE_MUSIC else ScanHistoryEntity.TYPE_AUDIOBOOK
+        val fileName = "${prefix}_${now}.json.gz"
+        writeGzipJson(File(snapshotsDir, fileName), snapshotJson.encodeToString(snapshot))
+        val avgLat = snapshot.items.filter { it.available && it.latencyMs > 0L }
+            .map { it.latencyMs }
+            .takeIf { it.isNotEmpty() }
+            ?.average()?.toLong()
+        val entity = ScanHistoryEntity(
+            recordType = recType,
+            timestamp = now,
+            durationMs = snapshot.durationMs,
+            topLevelTotal = snapshot.totalCount,
+            totalNodesScanned = snapshot.items.size,
+            availableTotal = snapshot.availableCount,
+            exportableUniqueCount = snapshot.availableCount,
+            avgLatencyMs = avgLat,
+            cancelled = cancelled,
+            snapshotFileName = fileName
+        )
+        val id = historyDao.insert(entity)
+        pruneOverflowRecords()
+        id
+    }
+
+    /**
+     * 持久化弹幕源（DANMU_SCAN）扫描快照
+     */
+    suspend fun saveDanmuSnapshot(
+        items: List<DanmuSourceItem>,
+        durationMs: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val fileName = "danmu_${now}.json.gz"
+        writeGzipJson(File(snapshotsDir, fileName), snapshotJson.encodeToString(items))
+        val okCnt = items.count { it.available }
+        val avgLat = items.filter { it.available && it.latencyMs > 0L }
+            .map { it.latencyMs }
+            .takeIf { it.isNotEmpty() }
+            ?.average()?.toLong()
+        val entity = ScanHistoryEntity(
+            recordType = ScanHistoryEntity.TYPE_DANMU,
+            timestamp = now,
+            durationMs = durationMs,
+            topLevelTotal = items.size,
+            totalNodesScanned = items.size,
+            availableTotal = okCnt,
+            exportableUniqueCount = okCnt,
+            avgLatencyMs = avgLat,
+            cancelled = false,
+            snapshotFileName = fileName
+        )
+        val id = historyDao.insert(entity)
+        pruneOverflowRecords()
+        id
+    }
+
+    suspend fun loadLatestComicSnapshot(): ComicScanSnapshot? = withContext(Dispatchers.IO) {
+        val latest = historyDao.getLatestByType(ScanHistoryEntity.TYPE_COMIC) ?: return@withContext null
+        readSnapshotFile<ComicScanSnapshot>(latest.snapshotFileName)
+    }
+
+    suspend fun loadComicSnapshotById(id: Long): ComicScanSnapshot? = withContext(Dispatchers.IO) {
+        val entity = historyDao.getById(id) ?: return@withContext null
+        readSnapshotFile<ComicScanSnapshot>(entity.snapshotFileName)
+    }
+
+    suspend fun loadLatestNovelSnapshot(): NovelScanSnapshot? = withContext(Dispatchers.IO) {
+        val latest = historyDao.getLatestByType(ScanHistoryEntity.TYPE_NOVEL) ?: return@withContext null
+        readSnapshotFile<NovelScanSnapshot>(latest.snapshotFileName)
+    }
+
+    suspend fun loadNovelSnapshotById(id: Long): NovelScanSnapshot? = withContext(Dispatchers.IO) {
+        val entity = historyDao.getById(id) ?: return@withContext null
+        readSnapshotFile<NovelScanSnapshot>(entity.snapshotFileName)
+    }
+
+    suspend fun loadLatestAudioSnapshot(kind: AudioSourceKind): AudioSourceSnapshot? = withContext(Dispatchers.IO) {
+        val recType = if (kind == AudioSourceKind.MUSIC) ScanHistoryEntity.TYPE_MUSIC else ScanHistoryEntity.TYPE_AUDIOBOOK
+        val latest = historyDao.getLatestByType(recType) ?: return@withContext null
+        readSnapshotFile<AudioSourceSnapshot>(latest.snapshotFileName)
+    }
+
+    suspend fun loadAudioSnapshotById(id: Long): AudioSourceSnapshot? = withContext(Dispatchers.IO) {
+        val entity = historyDao.getById(id) ?: return@withContext null
+        readSnapshotFile<AudioSourceSnapshot>(entity.snapshotFileName)
+    }
+
+    suspend fun loadLatestDanmuSnapshot(): List<DanmuSourceItem>? = withContext(Dispatchers.IO) {
+        val latest = historyDao.getLatestByType(ScanHistoryEntity.TYPE_DANMU) ?: return@withContext null
+        readSnapshotFile<List<DanmuSourceItem>>(latest.snapshotFileName)
+    }
+
+    suspend fun loadDanmuSnapshotById(id: Long): List<DanmuSourceItem>? = withContext(Dispatchers.IO) {
+        val entity = historyDao.getById(id) ?: return@withContext null
+        readSnapshotFile<List<DanmuSourceItem>>(entity.snapshotFileName)
+    }
+
+    /**
+     * 解压并提取任意历史快照的完整明细条目：(标题与分组, URL与延迟说明, 是否可用)
+     */
+    suspend fun inspectSnapshotItems(
+        entity: ScanHistoryEntity
+    ): List<Triple<String, String, Boolean>> = withContext(Dispatchers.IO) {
+        when (entity.recordType) {
+            ScanHistoryEntity.TYPE_REPO -> {
+                val snap = readSnapshotFile<PersistedSnapshot>(entity.snapshotFileName) ?: return@withContext emptyList()
+                val out = ArrayList<Triple<String, String, Boolean>>()
+                fun walk(nodes: List<RepoNode>, depth: Int) {
+                    for (n in nodes) {
+                        val prefix = if (depth > 0) "└ ".repeat(depth.coerceAtMost(2)) else ""
+                        val lat = n.totalMs?.let { "${it}ms" } ?: "-"
+                        out.add(Triple("$prefix${n.name} [${n.kind.label}]", "${n.url} ($lat)", n.available))
+                        if (n.children.isNotEmpty()) walk(n.children, depth + 1)
+                    }
+                }
+                walk(snap.roots, 0)
+                out
+            }
+            ScanHistoryEntity.TYPE_LIVE -> {
+                val snap = readSnapshotFile<LiveScanSnapshot>(entity.snapshotFileName) ?: return@withContext emptyList()
+                snap.groups.flatMap { grp ->
+                    grp.items.map { ch ->
+                        val lat = if (ch.ttfbMs > 0) "${ch.ttfbMs}ms" else "-"
+                        Triple("[${grp.name}] ${ch.name}", "${ch.url} ($lat)", ch.ok)
+                    }
+                }
+            }
+            ScanHistoryEntity.TYPE_COMIC -> {
+                val snap = readSnapshotFile<ComicScanSnapshot>(entity.snapshotFileName) ?: return@withContext emptyList()
+                snap.items.map { c ->
+                    Triple("[${c.origin.label}] ${c.name}", "${c.url} (${c.latencyMs}ms)", c.available)
+                }
+            }
+            ScanHistoryEntity.TYPE_NOVEL -> {
+                val snap = readSnapshotFile<NovelScanSnapshot>(entity.snapshotFileName) ?: return@withContext emptyList()
+                snap.items.map { n ->
+                    Triple("[${n.group}] ${n.name}", "${n.url} (${n.latencyMs}ms)", n.available)
+                }
+            }
+            ScanHistoryEntity.TYPE_MUSIC, ScanHistoryEntity.TYPE_AUDIOBOOK -> {
+                val snap = readSnapshotFile<AudioSourceSnapshot>(entity.snapshotFileName) ?: return@withContext emptyList()
+                snap.items.map { a ->
+                    Triple(a.name, "${a.url} (${a.latencyMs}ms)", a.available)
+                }
+            }
+            ScanHistoryEntity.TYPE_DANMU -> {
+                val list = readSnapshotFile<List<DanmuSourceItem>>(entity.snapshotFileName) ?: return@withContext emptyList()
+                list.map { d ->
+                    Triple(d.name, "${d.url} (${d.latencyMs}ms)", d.available)
+                }
+            }
+            else -> emptyList()
+        }
+    }
 
     suspend fun deleteHistoryById(id: Long) = withContext(Dispatchers.IO) {
         val entity = historyDao.getById(id)

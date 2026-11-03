@@ -24,19 +24,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,9 +47,11 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,7 +60,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +87,7 @@ import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SeedLine
 import com.ysc.helper.model.SourceHubSubTab
 import com.ysc.helper.model.SpeedGrade
+import com.ysc.helper.novel.NovelEngine
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusBadRed
@@ -90,14 +96,16 @@ import com.ysc.helper.viewmodel.FilteredTreeData
 import java.util.Locale
 
 /**
- * V5.0 Tab 1：「源中心」
- * - 源用分离 + 6 大分类独立抓取 + 独立统计（影视源 / 直播源 / 漫画源 / 小说源 / 音乐&听书源 / 悟道者&弹幕）
- * - 原首页「全网扫描」已按需完整内聚迁入「影视源」顶部折叠抓取控制台
+ * V5.1 Tab 1：「源中心」
+ * - 列表上滑自动收拢顶部全部抓取/导出面板，最大化源列表可视区域；下滑或点提示条立即恢复显示（Requirement 5）
+ * - 小说源保留全部成人书源并独立划分至「🔞 成人书源专组」分组（Requirement 2）
+ * - 顶部直连全类型「🕒扫描历史」（覆盖影视/直播/漫画/小说/音乐/听书/弹幕全部 7 类扫描结果，Requirement 3）
  */
 @Composable
 fun SourceHubScreen(
     activeSubTab: SourceHubSubTab,
     onSelectSubTab: (SourceHubSubTab) -> Unit,
+    onOpenScanHistory: () -> Unit,
     // 影视源（含迁入的全网扫描）
     isVodRunning: Boolean,
     vodProgress: ScanProgress,
@@ -201,14 +209,38 @@ fun SourceHubScreen(
     isDanmuProbing: Boolean,
     danmuSources: List<DanmuSourceItem>,
     onStartDanmuProbe: () -> Unit,
-    onCopyDanmuJson: () -> Unit,
+    onCopyAllDanmuJson: () -> Unit,
     onCopyText: (String) -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 1. 顶部全分类独立统计矩阵 + 分段导航栏
+    var collapseUpper by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(activeSubTab) {
+        collapseUpper = false
+    }
+
+    val nestedScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -15f) {
+                    collapseUpper = true
+                } else if (available.y > 15f) {
+                    collapseUpper = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .nestedScroll(nestedScrollConnection)
+    ) {
+        // 1. 顶部全分类独立统计矩阵 + 扫描历史直达入口
         SurfaceSourceSubBar(
             activeSubTab = activeSubTab,
             onSelectSubTab = onSelectSubTab,
+            onOpenScanHistory = onOpenScanHistory,
             vodAvailable = vodStatistics.exportableUniqueCount,
             liveAvailable = liveSnapshot?.availableCount ?: 0,
             comicAvailable = comicSnapshot?.availableCount ?: 0,
@@ -218,10 +250,43 @@ fun SourceHubScreen(
             danmuAvailable = danmuSources.count { it.available }
         )
 
+        // 当顶部功能卡片因上滑被自动收拢时，保留一条 26dp 极窄提示条，下滑列表或点此均可一键恢复显示
+        AnimatedVisibility(visible = collapseUpper) {
+            Surface(
+                color = PrimaryBlue.copy(alpha = 0.12f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { collapseUpper = false }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.UnfoldMore,
+                        contentDescription = null,
+                        tint = PrimaryBlue,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "已自动收拢顶部功能面板以放大源列表（下滑列表或点此恢复显示）",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PrimaryBlue
+                    )
+                }
+            }
+        }
+
         // 2. 当前选中的源管理子模块
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (activeSubTab) {
                 SourceHubSubTab.VOD -> VodSourceWithScanPanel(
+                    collapseUpper = collapseUpper,
                     isRunning = isVodRunning,
                     progress = vodProgress,
                     batchInputText = batchInputText,
@@ -282,12 +347,14 @@ fun SourceHubScreen(
                 )
 
                 SourceHubSubTab.COMIC -> Column(modifier = Modifier.fillMaxSize()) {
-                    ShortcutBanner(
-                        title = "🎨 已支持 App 内直接看漫画！",
-                        subtitle = "无需外部软件，点此进入「书漫阁」直接搜国漫/日漫并高清条漫阅读",
-                        buttonLabel = "去看漫画",
-                        onClick = onJumpToComicReader
-                    )
+                    AnimatedVisibility(visible = !collapseUpper) {
+                        ShortcutBanner(
+                            title = "🎨 已自动同步至「书漫阁」多图源搜索！",
+                            subtitle = "点此进入「书漫阁」，可直接全图源并发搜漫或勾选指定图源连续阅读",
+                            buttonLabel = "去看漫画",
+                            onClick = onJumpToComicReader
+                        )
+                    }
                     ComicScreen(
                         isRunning = isComicRunning,
                         isOtherBusy = false,
@@ -305,11 +372,13 @@ fun SourceHubScreen(
                         onExportYiciyuanFile = onExportYiciyuanFile,
                         onCopyLegadoJson = onCopyLegadoComicJson,
                         onExportLegadoFile = onExportLegadoComicFile,
-                        onCopyText = onCopyText
+                        onCopyText = onCopyText,
+                        collapseUpperControls = collapseUpper
                     )
                 }
 
                 SourceHubSubTab.NOVEL -> NovelSourceSubScreen(
+                    collapseUpper = collapseUpper,
                     isRunning = isNovelRunning,
                     progress = novelProgress,
                     snapshot = novelSnapshot,
@@ -326,6 +395,7 @@ fun SourceHubScreen(
                 )
 
                 SourceHubSubTab.AUDIO_MUSIC -> AudioMusicSourceSubScreen(
+                    collapseUpper = collapseUpper,
                     isMusicRunning = isMusicRunning,
                     musicProgress = musicProgress,
                     musicSnapshot = musicSnapshot,
@@ -345,10 +415,11 @@ fun SourceHubScreen(
                 )
 
                 SourceHubSubTab.WUDAOZHE_DANMU -> WudaozheAndDanmuSubScreen(
+                    collapseUpper = collapseUpper,
                     isProbing = isDanmuProbing,
                     danmuSources = danmuSources,
                     onStartProbe = onStartDanmuProbe,
-                    onCopyAllDanmuJson = onCopyDanmuJson,
+                    onCopyAllDanmuJson = onCopyAllDanmuJson,
                     onCopyText = onCopyText
                 )
             }
@@ -360,6 +431,7 @@ fun SourceHubScreen(
 private fun SurfaceSourceSubBar(
     activeSubTab: SourceHubSubTab,
     onSelectSubTab: (SourceHubSubTab) -> Unit,
+    onOpenScanHistory: () -> Unit,
     vodAvailable: Int,
     liveAvailable: Int,
     comicAvailable: Int,
@@ -368,16 +440,16 @@ private fun SurfaceSourceSubBar(
     audiobookAvailable: Int,
     danmuAvailable: Int
 ) {
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        // 6 类源独立统计计数胶囊条
         Row(
             modifier = Modifier
-                .fillMaxWidth()
+                .weight(1f)
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -404,14 +476,25 @@ private fun SurfaceSourceSubBar(
                 )
             }
         }
+        Spacer(modifier = Modifier.width(6.dp))
+        OutlinedButton(
+            onClick = onOpenScanHistory,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            modifier = Modifier.height(30.dp)
+        ) {
+            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(14.dp))
+            Spacer(modifier = Modifier.width(2.dp))
+            Text("历史", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
 /**
- * 迁入「影视源」顶部的全网扫描与批量粘贴控制台（支持收起/展开输入区，不遮挡下方结果树）
+ * 迁入「影视源」顶部的全网扫描与批量粘贴控制台（支持上滑自动收拢，下滑恢复显示）
  */
 @Composable
 private fun VodSourceWithScanPanel(
+    collapseUpper: Boolean,
     isRunning: Boolean,
     progress: ScanProgress,
     batchInputText: String,
@@ -445,149 +528,151 @@ private fun VodSourceWithScanPanel(
     var newSeedUrl by remember { mutableStateOf("") }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
-            )
-        ) {
-            Column(modifier = Modifier.padding(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "🚀 影视源独立抓取与全网扫描（内置 48+ 主仓 & 悟道者矩阵）",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.5.sp
-                        )
-                        Text(
-                            text = if (isRunning) progress.currentUrl.ifBlank { "多线程并发探测中..." }
-                            else "独立统计：总扫描 ${statistics.totalNodesScanned} 节点 · 有效单仓 ${statistics.exportableUniqueCount} 条 · 多仓 ${statistics.availableMultis} 组",
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    TextButton(
-                        onClick = { expandInputBox = !expandInputBox },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+        AnimatedVisibility(visible = !collapseUpper) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                )
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(if (expandInputBox) "收起输入" else "批量输入", fontSize = 11.sp)
-                        Icon(
-                            imageVector = if (expandInputBox) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                if (isRunning) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val frac = if (progress.total > 0) (progress.completed.toFloat() / progress.total).coerceIn(0f, 1f) else 0f
-                    LinearProgressIndicator(
-                        progress = { frac },
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (!isRunning) {
-                        Button(
-                            onClick = onStartFullScan,
-                            modifier = Modifier.weight(1.2f),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("全网扫描影视源", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "🚀 影视源独立抓取与全网扫描（内置 48+ 主仓 & 悟道者矩阵）",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp
+                            )
+                            Text(
+                                text = if (isRunning) progress.currentUrl.ifBlank { "多线程并发探测中..." }
+                                else "独立统计：总扫描 ${statistics.totalNodesScanned} 节点 · 有效单仓 ${statistics.exportableUniqueCount} 条 · 多仓 ${statistics.availableMultis} 组",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        OutlinedButton(
-                            onClick = onStartGivenScan,
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        TextButton(
+                            onClick = { expandInputBox = !expandInputBox },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text("仅验证输入", fontSize = 12.sp)
-                        }
-                    } else {
-                        Button(
-                            onClick = onCancelScan,
-                            colors = ButtonDefaults.buttonColors(containerColor = StatusBadRed),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("停止扫描（保留已测速可用仓）", fontSize = 12.sp, color = Color.White)
+                            Text(if (expandInputBox) "收起输入" else "批量输入", fontSize = 11.sp)
+                            Icon(
+                                imageVector = if (expandInputBox) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
-                }
 
-                AnimatedVisibility(visible = expandInputBox) {
-                    Column(modifier = Modifier.padding(top = 8.dp)) {
-                        OutlinedTextField(
-                            value = batchInputText,
-                            onValueChange = onBatchInputChange,
-                            label = { Text("批量粘贴待验证接口（一行一个 URL 或 名称,URL）", fontSize = 11.sp) },
-                            minLines = 3,
-                            maxLines = 5,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    if (isRunning) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedTextField(
-                                value = newSeedName,
-                                onValueChange = { newSeedName = it },
-                                placeholder = { Text("线路名", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(0.35f)
-                            )
-                            OutlinedTextField(
-                                value = newSeedUrl,
-                                onValueChange = { newSeedUrl = it },
-                                placeholder = { Text("https://...", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(0.65f)
-                            )
-                            IconButton(
-                                onClick = {
-                                    if (newSeedUrl.isNotBlank()) {
-                                        onAddCustomSeed(newSeedName.ifBlank { "自定义源" }, newSeedUrl, false)
-                                        newSeedName = ""
-                                        newSeedUrl = ""
-                                    }
-                                }
+                        val frac = if (progress.total > 0) (progress.completed.toFloat() / progress.total).coerceIn(0f, 1f) else 0f
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (!isRunning) {
+                            Button(
+                                onClick = onStartFullScan,
+                                modifier = Modifier.weight(1.2f),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                             ) {
-                                Icon(Icons.Default.Add, contentDescription = "添加")
+                                Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("全网扫描影视源", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = onStartGivenScan,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("仅验证输入", fontSize = 12.sp)
+                            }
+                        } else {
+                            Button(
+                                onClick = onCancelScan,
+                                colors = ButtonDefaults.buttonColors(containerColor = StatusBadRed),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("停止扫描（保留已测速可用仓）", fontSize = 12.sp, color = Color.White)
                             }
                         }
-                        if (customSeeds.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(4.dp))
+                    }
+
+                    AnimatedVisibility(visible = expandInputBox) {
+                        Column(modifier = Modifier.padding(top = 8.dp)) {
+                            OutlinedTextField(
+                                value = batchInputText,
+                                onValueChange = onBatchInputChange,
+                                label = { Text("批量粘贴待验证接口（一行一个 URL 或 名称,URL）", fontSize = 11.sp) },
+                                minLines = 3,
+                                maxLines = 5,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
                             Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                customSeeds.forEach { s ->
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = { onRemoveCustomSeed(s.url) },
-                                        label = { Text("${s.name} ✕", fontSize = 10.5.sp) }
-                                    )
+                                OutlinedTextField(
+                                    value = newSeedName,
+                                    onValueChange = { newSeedName = it },
+                                    placeholder = { Text("线路名", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.35f)
+                                )
+                                OutlinedTextField(
+                                    value = newSeedUrl,
+                                    onValueChange = { newSeedUrl = it },
+                                    placeholder = { Text("https://...", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.65f)
+                                )
+                                IconButton(
+                                    onClick = {
+                                        if (newSeedUrl.isNotBlank()) {
+                                            onAddCustomSeed(newSeedName.ifBlank { "自定义源" }, newSeedUrl, false)
+                                            newSeedName = ""
+                                            newSeedUrl = ""
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "添加")
+                                }
+                            }
+                            if (customSeeds.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    customSeeds.forEach { s ->
+                                        FilterChip(
+                                            selected = true,
+                                            onClick = { onRemoveCustomSeed(s.url) },
+                                            label = { Text("${s.name} ✕", fontSize = 10.5.sp) }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -596,7 +681,7 @@ private fun VodSourceWithScanPanel(
             }
         }
 
-        // 下方直接复用成熟的多仓展开树、筛选器、JSON/BCL/离线ZIP导出界面
+        // 下方多仓树列表（当 collapseUpper == true 时，ResultScreen 内部上方卡片同步收拢，释放 85%+ 屏幕高度！）
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             ResultScreen(
                 statistics = statistics,
@@ -616,7 +701,8 @@ private fun VodSourceWithScanPanel(
                 onCopyBclConfig = onCopyBclConfig,
                 onExportLocalPackZip = onExportLocalPackZip,
                 onCopyClanUri = { onCopyText("clan://localhost/TVBox/duo.json") },
-                onCopySingleUrl = onCopyText
+                onCopySingleUrl = onCopyText,
+                collapseUpperControls = collapseUpper
             )
         }
     }
@@ -659,10 +745,11 @@ private fun ShortcutBanner(
 }
 
 /**
- * 源中心子页 4：小说源独立抓取、独立统计与 Legado 书源导出
+ * 源中心子页 4：小说源独立抓取（保留成人书源并专门归入「🔞 成人书源专组」，上滑自动收拢面板）
  */
 @Composable
 private fun NovelSourceSubScreen(
+    collapseUpper: Boolean,
     isRunning: Boolean,
     progress: ScanProgress,
     snapshot: NovelScanSnapshot?,
@@ -677,109 +764,177 @@ private fun NovelSourceSubScreen(
     onJumpToNovelReader: () -> Unit,
     onCopyText: (String) -> Unit
 ) {
-    val visibleItems = remember(snapshot, keyword, onlyAvailable) {
-        val raw = snapshot?.items.orEmpty()
+    var selectedGroupFilter by rememberSaveable { mutableStateOf("ALL") }
+
+    val allItems = snapshot?.items.orEmpty()
+    val adultCount = remember(allItems) {
+        allItems.count { it.isAdultGroup || it.group.contains("成人") || it.group == NovelEngine.ADULT_GROUP_LABEL }
+    }
+    val normalCount = allItems.size - adultCount
+
+    val dynamicGroups = remember(allItems) {
+        allItems.map { it.group.trim() }
+            .filter { it.isNotBlank() && it != NovelEngine.ADULT_GROUP_LABEL }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .take(8)
+            .map { it.key }
+    }
+
+    val visibleItems = remember(allItems, keyword, onlyAvailable, selectedGroupFilter) {
         val q = keyword.trim().lowercase(Locale.ROOT)
-        raw.filter { item ->
-            (!onlyAvailable || item.available) &&
+        allItems.filter { item ->
+            val isAdult = item.isAdultGroup || item.group.contains("成人") || item.group == NovelEngine.ADULT_GROUP_LABEL
+            val groupMatch = when (selectedGroupFilter) {
+                "ALL" -> true
+                "NORMAL" -> !isAdult
+                "ADULT" -> isAdult
+                else -> item.group.trim() == selectedGroupFilter
+            }
+            groupMatch &&
+                (!onlyAvailable || item.available) &&
                 (q.isEmpty() || "${item.name} ${item.group} ${item.url}".lowercase(Locale.ROOT).contains(q))
         }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        ShortcutBanner(
-            title = "📖 内置搜小说 + 阅读器 + 多线程下载整本(.txt)",
-            subtitle = "点此前往「书漫阁」直接搜书阅读，支持一键整本缓存离线 TXT 到手机",
-            buttonLabel = "搜书/下载整本",
-            onClick = onJumpToNovelReader
-        )
+        AnimatedVisibility(visible = !collapseUpper) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                ShortcutBanner(
+                    title = "📖 已自动同步至「书漫阁」全书源/自选书源搜索！",
+                    subtitle = "点击前往「书漫阁」，可一次性搜全部书源或勾选指定书源，支持整本下载与查广告",
+                    buttonLabel = "去搜书阅读",
+                    onClick = onJumpToNovelReader
+                )
 
-        Card(
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("📚 小说书源独立抓取（悟道者 6 库 + 开源阅读精品源）", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        val statLine = if (snapshot != null) {
-                            "独立统计：发现 ${snapshot.totalDiscovered} 条 · 测速可用 ${snapshot.availableCount}/${snapshot.items.size} · 净化成人源 ${snapshot.filteredAdultCount} 条"
-                        } else {
-                            "尚未扫描，点击右侧按钮开始并发检测可用小说书源"
-                        }
-                        Text(statLine, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-                    }
-                    if (!isRunning) {
-                        Button(onClick = onStartScan, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("抓取小说源", fontSize = 12.sp)
-                        }
-                    } else {
-                        Button(
-                            onClick = onCancelScan,
-                            colors = ButtonDefaults.buttonColors(containerColor = StatusBadRed),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("停止", fontSize = 12.sp, color = Color.White)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("📚 小说书源独立抓取（保留全部书源 · 成人源独立分组）", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                val statLine = if (snapshot != null) {
+                                    "发现 ${snapshot.totalDiscovered} 条 · 可用 ${snapshot.availableCount}/${snapshot.items.size} · 常规 $normalCount 条 · 🔞成人专组 $adultCount 条"
+                                } else {
+                                    "尚未扫描，点击右侧按钮开始并发检测可用小说书源（自动同步至书漫阁）"
+                                }
+                                Text(statLine, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+                            }
+                            if (!isRunning) {
+                                Button(onClick = onStartScan, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("抓取小说源", fontSize = 12.sp)
+                                }
+                            } else {
+                                Button(
+                                    onClick = onCancelScan,
+                                    colors = ButtonDefaults.buttonColors(containerColor = StatusBadRed),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("停止", fontSize = 12.sp, color = Color.White)
+                                }
+                            }
+                        }
+
+                        if (isRunning) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(4.dp))
+                            Text(progress.currentUrl, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = onlyAvailable,
+                                onClick = onToggleOnlyAvailable,
+                                label = { Text("仅看可用", fontSize = 11.sp) }
+                            )
+                            OutlinedButton(
+                                onClick = onCopyLegadoJson,
+                                enabled = (snapshot?.availableCount ?: 0) > 0,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("复制阅读书源", fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = onExportLegadoFile,
+                                enabled = (snapshot?.availableCount ?: 0) > 0,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("导出.json", fontSize = 11.sp)
+                            }
                         }
                     }
                 }
 
-                if (isRunning) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(4.dp))
-                    Text(progress.currentUrl, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = onlyAvailable,
-                        onClick = onToggleOnlyAvailable,
-                        label = { Text("仅看可用", fontSize = 11.sp) }
-                    )
-                    OutlinedButton(
-                        onClick = onCopyLegadoJson,
-                        enabled = (snapshot?.availableCount ?: 0) > 0,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("复制阅读书源", fontSize = 11.sp)
-                    }
-                    Button(
-                        onClick = onExportLegadoFile,
-                        enabled = (snapshot?.availableCount ?: 0) > 0,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("导出.json", fontSize = 11.sp)
-                    }
-                }
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = keyword,
+                    onValueChange = onKeywordChange,
+                    placeholder = { Text("筛选小说书源名称 / 分组 / 域名...", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
-        OutlinedTextField(
-            value = keyword,
-            onValueChange = onKeywordChange,
-            placeholder = { Text("筛选小说书源名称 / 分组 / 域名...", fontSize = 12.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            singleLine = true,
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(modifier = Modifier.height(6.dp))
+        // 下排独立分类分组条（含专门分出来的「🔞 成人书源专组」，绝不与源混排）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = selectedGroupFilter == "ALL",
+                onClick = { selectedGroupFilter = "ALL" },
+                label = { Text("全部分组(${allItems.size})", fontSize = 11.sp) }
+            )
+            FilterChip(
+                selected = selectedGroupFilter == "NORMAL",
+                onClick = { selectedGroupFilter = "NORMAL" },
+                label = { Text("✅常规书源($normalCount)", fontSize = 11.sp) }
+            )
+            FilterChip(
+                selected = selectedGroupFilter == "ADULT",
+                onClick = { selectedGroupFilter = "ADULT" },
+                label = {
+                    Text(
+                        text = "🔞成人书源专组($adultCount)",
+                        fontSize = 11.sp,
+                        color = if (selectedGroupFilter == "ADULT") Color.Unspecified else StatusBadRed
+                    )
+                }
+            )
+            dynamicGroups.forEach { grp ->
+                FilterChip(
+                    selected = selectedGroupFilter == grp,
+                    onClick = { selectedGroupFilter = grp },
+                    label = { Text(grp, fontSize = 11.sp) }
+                )
+            }
+        }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -787,6 +942,7 @@ private fun NovelSourceSubScreen(
             contentPadding = PaddingValues(bottom = 16.dp)
         ) {
             items(visibleItems, key = { it.id }) { item ->
+                val isAdult = item.isAdultGroup || item.group.contains("成人") || item.group == NovelEngine.ADULT_GROUP_LABEL
                 Card(shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
@@ -796,8 +952,25 @@ private fun NovelSourceSubScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(item.name, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = item.name,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
                                 Spacer(modifier = Modifier.width(6.dp))
+                                if (isAdult) {
+                                    Box(
+                                        modifier = Modifier
+                                            .background(StatusBadRed.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    ) {
+                                        Text("🔞成人专组", fontSize = 9.5.sp, color = StatusBadRed, fontWeight = FontWeight.Bold)
+                                    }
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                }
                                 val c = if (item.available) StatusOkGreen else StatusBadRed
                                 Text(
                                     text = if (item.available) "${item.latencyMs}ms" else "不可达",
@@ -825,10 +998,11 @@ private fun NovelSourceSubScreen(
 }
 
 /**
- * 源中心子页 5：音乐源（洛雪LX .js）与听书源（有声书源）双独立抓取 + 双独立统计面板
+ * 源中心子页 5：音乐源（洛雪LX .js）与听书源（有声书源）双独立抓取（上滑自动收拢顶部卡片）
  */
 @Composable
 private fun AudioMusicSourceSubScreen(
+    collapseUpper: Boolean,
     isMusicRunning: Boolean,
     musicProgress: ScanProgress,
     musicSnapshot: AudioSourceSnapshot?,
@@ -849,108 +1023,109 @@ private fun AudioMusicSourceSubScreen(
     var viewingMusicList by rememberSaveable { mutableStateOf(true) }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        // 双独立抓取统计卡片并排/上下清晰呈现
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // 音乐源独立卡片
-            Card(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { viewingMusicList = true },
-                border = if (viewingMusicList) BorderStroke(1.5.dp, PrimaryBlue) else null,
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.MusicNote, contentDescription = null, tint = PrimaryBlue, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("音乐源独立统计", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (musicSnapshot != null) "可用 ${musicSnapshot.availableCount} / 共 ${musicSnapshot.totalCount} 路"
-                        else "内置 ≥19 路洛雪/悟道者音源",
-                        fontSize = 11.sp,
-                        color = StatusOkGreen,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Button(
-                            onClick = if (isMusicRunning) onCancelMusicScan else onStartMusicScan,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (isMusicRunning) "停止" else "独立抓取", fontSize = 11.sp)
+        AnimatedVisibility(visible = !collapseUpper) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // 音乐源独立卡片
+                    Card(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { viewingMusicList = true },
+                        border = if (viewingMusicList) BorderStroke(1.5.dp, PrimaryBlue) else null,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.MusicNote, contentDescription = null, tint = PrimaryBlue, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("音乐源独立统计", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (musicSnapshot != null) "可用 ${musicSnapshot.availableCount} / 共 ${musicSnapshot.totalCount} 路"
+                                else "内置 ≥19 路洛雪/悟道者音源",
+                                fontSize = 11.sp,
+                                color = StatusOkGreen,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(
+                                    onClick = if (isMusicRunning) onCancelMusicScan else onStartMusicScan,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (isMusicRunning) "停止" else "独立抓取", fontSize = 11.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { onJumpToWatchListenAudio(true) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                ) {
+                                    Text("去听歌", fontSize = 11.sp)
+                                }
+                            }
+                            if (isMusicRunning) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
+                                Text(musicProgress.currentUrl, fontSize = 9.5.sp, maxLines = 1)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { onJumpToWatchListenAudio(true) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("去听歌", fontSize = 11.sp)
-                        }
                     }
-                    if (isMusicRunning) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
-                        Text(musicProgress.currentUrl, fontSize = 9.5.sp, maxLines = 1)
-                    }
-                }
-            }
 
-            // 听书源独立卡片
-            Card(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { viewingMusicList = false },
-                border = if (!viewingMusicList) BorderStroke(1.5.dp, AccentPurple) else null,
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Headphones, contentDescription = null, tint = AccentPurple, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("听书源独立统计", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (audiobookSnapshot != null) "可用 ${audiobookSnapshot.availableCount} / 共 ${audiobookSnapshot.totalCount} 路"
-                        else "内置 ≥49 路有声/听书源",
-                        fontSize = 11.sp,
-                        color = AccentPurple,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Button(
-                            onClick = if (isAudiobookRunning) onCancelAudiobookScan else onStartAudiobookScan,
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(if (isAudiobookRunning) "停止" else "独立抓取", fontSize = 11.sp, color = Color.White)
+                    // 听书源独立卡片
+                    Card(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { viewingMusicList = false },
+                        border = if (!viewingMusicList) BorderStroke(1.5.dp, AccentPurple) else null,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Headphones, contentDescription = null, tint = AccentPurple, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("听书源独立统计", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (audiobookSnapshot != null) "可用 ${audiobookSnapshot.availableCount} / 共 ${audiobookSnapshot.totalCount} 路"
+                                else "内置 ≥49 路有声/听书源",
+                                fontSize = 11.sp,
+                                color = AccentPurple,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(
+                                    onClick = if (isAudiobookRunning) onCancelAudiobookScan else onStartAudiobookScan,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (isAudiobookRunning) "停止" else "独立抓取", fontSize = 11.sp, color = Color.White)
+                                }
+                                OutlinedButton(
+                                    onClick = { onJumpToWatchListenAudio(false) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                                ) {
+                                    Text("去听书", fontSize = 11.sp)
+                                }
+                            }
+                            if (isAudiobookRunning) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
+                                Text(audiobookProgress.currentUrl, fontSize = 9.5.sp, maxLines = 1)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { onJumpToWatchListenAudio(false) },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                        ) {
-                            Text("去听书", fontSize = 11.sp)
-                        }
-                    }
-                    if (isAudiobookRunning) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
-                        Text(audiobookProgress.currentUrl, fontSize = 9.5.sp, maxLines = 1)
                     }
                 }
+                Spacer(modifier = Modifier.height(6.dp))
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 当前列表导出与展示
         val activeItems: List<AudioSourceItem> = if (viewingMusicList) {
             musicSnapshot?.items.orEmpty()
         } else {
@@ -962,11 +1137,18 @@ private fun AudioMusicSourceSubScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (viewingMusicList) "🎵 音乐源列表 (${activeItems.size})" else "🎧 听书源列表 (${activeItems.size})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = viewingMusicList,
+                    onClick = { viewingMusicList = true },
+                    label = { Text("🎵音乐源(${musicSnapshot?.items?.size ?: 0})", fontSize = 11.sp) }
+                )
+                FilterChip(
+                    selected = !viewingMusicList,
+                    onClick = { viewingMusicList = false },
+                    label = { Text("🎧听书源(${audiobookSnapshot?.items?.size ?: 0})", fontSize = 11.sp) }
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedButton(
                     onClick = if (viewingMusicList) onCopyMusicJson else onCopyAudiobookJson,
@@ -980,7 +1162,7 @@ private fun AudioMusicSourceSubScreen(
                     enabled = activeItems.isNotEmpty(),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 3.dp)
                 ) {
-                    Text("导出文件", fontSize = 11.sp)
+                    Text("导出", fontSize = 11.sp)
                 }
             }
         }
@@ -1033,6 +1215,7 @@ private fun AudioMusicSourceSubScreen(
  */
 @Composable
 private fun WudaozheAndDanmuSubScreen(
+    collapseUpper: Boolean,
     isProbing: Boolean,
     danmuSources: List<DanmuSourceItem>,
     onStartProbe: () -> Unit,
@@ -1045,28 +1228,30 @@ private fun WudaozheAndDanmuSubScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(bottom = 20.dp)
     ) {
-        item {
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f))
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("🌐 悟道者 (x.wudaozhe.net) & 真果鉴 0.2.171 深度集成总览", fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "• 影视多仓：已融合悟道者防失联总仓(0.12yue.de5.net/0/666)、x4pro、王二小、太阳等 9 路核心接口\n" +
-                            "• 真果鉴绿色引擎：已逆向移植 libduanju_core.so 的「爱看机器人」(ikanbotToken动态签名) + 全果系短剧\n" +
-                            "• 直播矩阵：已融合悟道者海量直播聚合 + Guovin + 虎牙/斗鱼/B站一起看 7 大直播列表\n" +
-                            "• 书漫音弹幕：已全量接入悟道者书源库、漫画源(250424)、洛雪音源(21路)及下方 12 路云弹幕节点",
-                        fontSize = 11.sp,
-                        lineHeight = 16.5.sp,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-                    )
+        if (!collapseUpper) {
+            item(key = "wudaozhe_overview") {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("🌐 悟道者 (x.wudaozhe.net) & 真果鉴 0.2.171 深度集成总览", fontWeight = FontWeight.ExtraBold, fontSize = 13.5.sp)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "• 影视多仓：已融合悟道者防失联总仓(0.12yue.de5.net/0/666)、x4pro、王二小、太阳等 9 路核心接口\n" +
+                                "• 真果鉴绿色引擎：已逆向移植 libduanju_core.so 的「爱看机器人」(ikanbotToken动态签名) + 全果系短剧\n" +
+                                "• 直播矩阵：已融合悟道者海量直播聚合 + Guovin + 虎牙/斗鱼/B站一起看 7 大直播列表\n" +
+                                "• 书漫音弹幕：已全量接入悟道者书源库、漫画源(250424)、洛雪音源(21路)及下方 12 路云弹幕节点",
+                            fontSize = 11.sp,
+                            lineHeight = 16.5.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                        )
+                    }
                 }
             }
         }
 
-        item {
+        item(key = "danmu_probe_bar") {
             Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),

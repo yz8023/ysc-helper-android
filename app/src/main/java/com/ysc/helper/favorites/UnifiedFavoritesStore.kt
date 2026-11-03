@@ -4,6 +4,7 @@ import com.ysc.helper.model.DramaItem
 import com.ysc.helper.model.FavoriteCategory
 import com.ysc.helper.model.GlobalFavoriteItem
 import com.ysc.helper.model.GlobalFavoritesStatistics
+import com.ysc.helper.model.NovelExactProgress
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -27,9 +28,10 @@ class UnifiedFavoritesStore(
 
     @Serializable
     data class PersistedGlobalFavorites(
-        val version: Int = 5,
+        val version: Int = 6,
         val items: List<GlobalFavoriteItem> = emptyList(),
-        val progressMap: Map<String, ReadingProgressRecord> = emptyMap()
+        val progressMap: Map<String, ReadingProgressRecord> = emptyMap(),
+        val novelExactProgressMap: Map<String, NovelExactProgress> = emptyMap()
     )
 
     companion object {
@@ -168,6 +170,40 @@ class UnifiedFavoritesStore(
 
     fun getProgress(id: String): Pair<Int, String>? = synchronized(lock) {
         payload.progressMap[id]?.let { it.index to it.title }
+    }
+
+    fun saveNovelExactProgress(bookId: String, exact: NovelExactProgress) = synchronized(lock) {
+        val newProgMap = LinkedHashMap(payload.progressMap).apply {
+            put(bookId, ReadingProgressRecord(index = exact.chapterIndex, title = exact.chapterTitle))
+        }
+        val newExactMap = LinkedHashMap(payload.novelExactProgressMap).apply {
+            put(bookId, exact)
+            if (size > 800) {
+                val oldestKey = entries.minByOrNull { it.value.updatedAtMs }?.key
+                if (oldestKey != null && oldestKey != bookId) remove(oldestKey)
+            }
+        }
+        val updatedItems = payload.items.map { fav ->
+            if (fav.id == bookId) {
+                fav.copy(
+                    lastProgressIndex = exact.chapterIndex,
+                    lastProgressTitle = exact.chapterTitle
+                )
+            } else fav
+        }
+        payload = payload.copy(
+            items = updatedItems,
+            progressMap = newProgMap,
+            novelExactProgressMap = newExactMap
+        )
+        flushLocked()
+    }
+
+    fun getNovelExactProgress(bookId: String): NovelExactProgress? = synchronized(lock) {
+        payload.novelExactProgressMap[bookId]
+            ?: payload.progressMap[bookId]?.let {
+                NovelExactProgress(chapterIndex = it.index, chapterTitle = it.title)
+            }
     }
 
     fun computeStatistics(): GlobalFavoritesStatistics = synchronized(lock) {

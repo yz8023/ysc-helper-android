@@ -2,6 +2,7 @@ package com.ysc.helper.novel
 
 import com.ysc.helper.comic.ComicSourceEngine
 import com.ysc.helper.engine.ThreadPoolManager
+import com.ysc.helper.model.NovelAdInspectionReport
 import com.ysc.helper.model.NovelBookItem
 import com.ysc.helper.model.NovelChapterItem
 import com.ysc.helper.model.NovelDownloadProgress
@@ -9,9 +10,11 @@ import com.ysc.helper.model.NovelScanSnapshot
 import com.ysc.helper.model.NovelSourceItem
 import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ProbeSettings
+import com.ysc.helper.model.ReadableSourceOption
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.network.ProbeHttpClient
+import com.ysc.helper.parser.DynamicSourceRuleEngine
 import com.ysc.helper.security.UrlSecurityValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -64,10 +67,13 @@ class NovelEngine(
     companion object {
         const val PROVIDER_QIMAO = "qimao"
         const val PROVIDER_KUWO = "kuwo"
+        const val PROVIDER_ALL = "all"
+        const val PROVIDER_CUSTOM_MULTI = "custom_multi"
+        const val ADULT_GROUP_LABEL = "🔞 成人书源专组"
 
-        val CATEGORIES = listOf("玄幻修仙", "都市生活", "历史军事", "科幻悬疑", "古代言情", "完本经典")
+        val CATEGORIES = listOf("玄幻修仙", "都市生活", "历史军事", "科幻悬疑", "古代言情", "完本经典", ADULT_GROUP_LABEL)
 
-        private const val MAX_NOVEL_SOURCE_CANDIDATES = 240
+        private const val MAX_NOVEL_SOURCE_CANDIDATES = 400
         private const val QIMAO_SIGN_KEY = "d3dGiJc651gSQ8w1"
         private const val QIMAO_AES_KEY = "242ccb8230d709e1"
         private const val QIMAO_SEARCH_URL = "https://api-bc.wtzw.com/api/v5/search/words"
@@ -148,14 +154,49 @@ class NovelEngine(
 
     private val idSeq = AtomicLong(1L)
     private val chapterCache = ConcurrentHashMap<String, List<NovelChapterItem>>()
+    private val dynamicSourcesMap = ConcurrentHashMap<String, NovelSourceItem>()
     private val offlineLock = Any()
     private val offlineIndexFile get() = File(offlineStorageDir, "offline_novels_index.json")
 
-    /* ==================== Part A：独立小说源抓取、净化、并发测速与导出 ==================== */
+    /**
+     * 将「源中心」扫描并持久化的可用小说书源桥接注册进「书漫阁」，供一键全源搜索、自选多书源搜索与阅读/整本下载使用
+     */
+    fun registerScannedSources(items: List<NovelSourceItem>) {
+        dynamicSourcesMap.clear()
+        for (item in items) {
+            if (DynamicSourceRuleEngine.canExecuteNovelRule(item)) {
+                dynamicSourcesMap["${DynamicSourceRuleEngine.NOVEL_DYN_PREFIX}${item.id}"] = item
+            }
+        }
+    }
+
+    fun getAvailableSourceOptions(): List<ReadableSourceOption> {
+        val out = ArrayList<ReadableSourceOption>()
+        out.add(ReadableSourceOption(PROVIDER_QIMAO, "七猫精品", group = "内置直连", isBuiltIn = true))
+        out.add(ReadableSourceOption(PROVIDER_KUWO, "酷喔书城", group = "内置直连", isBuiltIn = true))
+        val dynSorted = dynamicSourcesMap.entries
+            .sortedWith(compareBy<Map.Entry<String, NovelSourceItem>> { it.value.isAdultGroup }.thenBy { it.value.latencyMs })
+        for ((pid, item) in dynSorted) {
+            out.add(
+                ReadableSourceOption(
+                    providerId = pid,
+                    name = item.name,
+                    group = item.group,
+                    isBuiltIn = false,
+                    isAdult = item.isAdultGroup,
+                    latencyMs = item.latencyMs
+                )
+            )
+        }
+        return out
+    }
+
+    /* ==================== Part A：独立小说源抓取、成人专组归类、并发测速与导出 ==================== */
 
     private data class CandidateNovelRule(
         val name: String,
         val group: String,
+        val isAdultGroup: Boolean,
         val probeUrl: String,
         val normalizedKey: String,
         val userAgent: String,
@@ -240,10 +281,16 @@ class NovelEngine(
                                 val sourceType = (obj["bookSourceType"] as? JsonPrimitive)?.intOrNull ?: 0
                                 if (sourceType != 0) continue
 
+                                // V5.1 用户策略：小说源不净化/不丢弃成人书源，而是自动归入「🔞 成人书源专组」专门展示
                                 val combinedLower = "$name $group $rawUrl $comment".lowercase(Locale.ROOT)
-                                if (ADULT_NOVEL_KEYWORDS.any { combinedLower.contains(it) }) {
+                                val isAdult = ADULT_NOVEL_KEYWORDS.any { combinedLower.contains(it) }
+                                if (isAdult) {
                                     filteredAdultCounter.incrementAndGet()
-                                    continue
+                                }
+                                val resolvedGroup = when {
+                                    isAdult -> ADULT_GROUP_LABEL
+                                    group.isNotBlank() -> group
+                                    else -> "精品小说"
                                 }
 
                                 val probeUrl = ComicSourceEngine.extractProbeableHttpUrl(rawUrl) ?: continue
@@ -259,7 +306,8 @@ class NovelEngine(
                                     v.normalizedKey,
                                     CandidateNovelRule(
                                         name = name,
-                                        group = group.ifBlank { "精品小说" },
+                                        group = resolvedGroup,
+                                        isAdultGroup = isAdult,
                                         probeUrl = probeUrl,
                                         normalizedKey = v.normalizedKey,
                                         userAgent = cleanUa,
@@ -275,7 +323,7 @@ class NovelEngine(
 
             val candidates = candidatesByKey.values.toList()
             val totalCand = candidates.size
-            emit(ScanStage.PROBING, 0, totalCand, "已提取 $totalCand 条纯净小说书源，开始并发测速...", force = true)
+            emit(ScanStage.PROBING, 0, totalCand, "已提取 $totalCand 条小说书源（含成人专组），开始并发测速...", force = true)
 
             val probeSem = Semaphore(settings.maxConcurrency.coerceIn(8, 36))
             val probedDone = AtomicInteger(0)
@@ -294,6 +342,7 @@ class NovelEngine(
                                     url = cand.probeUrl,
                                     normalizedUrl = cand.normalizedKey,
                                     available = false,
+                                    isAdultGroup = cand.isAdultGroup,
                                     searchUrlRule = cand.searchRuleSummary,
                                     rawJsonText = cand.rawJsonText,
                                     errorNote = e.message?.take(40) ?: "探测失败"
@@ -321,13 +370,16 @@ class NovelEngine(
                     }
                 }
             )
+            registerScannedSources(sorted)
+            val adultCnt = sorted.count { it.isAdultGroup }
             emit(ScanStage.COMPLETED, sorted.size, sorted.size, "小说源检测完成：可用 ${sorted.count { it.available }}/${sorted.size}", force = true)
             NovelScanSnapshot(
                 timestamp = System.currentTimeMillis(),
                 durationMs = System.currentTimeMillis() - startMs,
                 totalDiscovered = rawDiscoveredCounter.get(),
                 availableCount = sorted.count { it.available },
-                filteredAdultCount = filteredAdultCounter.get(),
+                filteredAdultCount = 0,
+                adultGroupCount = adultCnt,
                 items = sorted
             )
         }
@@ -356,6 +408,7 @@ class NovelEngine(
                 normalizedUrl = cand.normalizedKey,
                 available = false,
                 latencyMs = resp.ttfbMs,
+                isAdultGroup = cand.isAdultGroup,
                 searchUrlRule = cand.searchRuleSummary,
                 rawJsonText = cand.rawJsonText,
                 errorNote = resp.error.ifBlank { "不可达" }
@@ -372,6 +425,7 @@ class NovelEngine(
                 normalizedUrl = cand.normalizedKey,
                 available = false,
                 latencyMs = resp.ttfbMs,
+                isAdultGroup = cand.isAdultGroup,
                 searchUrlRule = cand.searchRuleSummary,
                 rawJsonText = cand.rawJsonText,
                 errorNote = "停靠失效域名"
@@ -385,6 +439,7 @@ class NovelEngine(
             normalizedUrl = cand.normalizedKey,
             available = true,
             latencyMs = resp.ttfbMs.coerceAtLeast(1L),
+            isAdultGroup = cand.isAdultGroup,
             searchUrlRule = cand.searchRuleSummary,
             rawJsonText = cand.rawJsonText
         )
@@ -397,12 +452,25 @@ class NovelEngine(
         return prettyJson.encodeToString(JsonArray.serializer(), JsonArray(objs))
     }
 
-    /* ==================== Part B：内置双引擎小说搜书、目录与正文阅读 ==================== */
+    /* ==================== Part B：内置双引擎 + 已扫描开源阅读书源 全源/自选多源搜书、目录与正文阅读 ==================== */
 
     suspend fun browseNovels(
         category: String = "玄幻修仙",
-        providerFilter: String = "all"
+        providerFilter: String = PROVIDER_ALL,
+        selectedProviderIds: Set<String> = emptySet()
     ): List<NovelBookItem> {
+        if (category == ADULT_GROUP_LABEL) {
+            val adultSources = dynamicSourcesMap.filter { it.value.isAdultGroup }.keys
+            if (adultSources.isNotEmpty()) {
+                return searchNovels("热门", PROVIDER_CUSTOM_MULTI, adultSources)
+            }
+        }
+        if (DynamicSourceRuleEngine.isDynamicNovelProvider(providerFilter)) {
+            val dyn = dynamicSourcesMap[providerFilter] ?: return emptyList()
+            return runCatching {
+                DynamicSourceRuleEngine.browseNovels(dyn, category, httpClient)
+            }.getOrDefault(emptyList())
+        }
         val seedKeyword = when (category) {
             "玄幻修仙" -> "修仙"
             "都市生活" -> "都市"
@@ -410,30 +478,64 @@ class NovelEngine(
             "科幻悬疑" -> "星际"
             "古代言情" -> "锦绣"
             "完本经典" -> "剑道"
+            ADULT_GROUP_LABEL -> "豪门"
             else -> "玄幻"
         }
-        return searchNovels(seedKeyword, providerFilter)
+        return searchNovels(seedKeyword, providerFilter, selectedProviderIds)
     }
 
     suspend fun searchNovels(
         keyword: String,
-        providerFilter: String = "all"
+        providerFilter: String = PROVIDER_ALL,
+        selectedProviderIds: Set<String> = emptySet(),
+        onPartialResults: ((List<NovelBookItem>) -> Unit)? = null
     ): List<NovelBookItem> = coroutineScope {
         val kw = keyword.trim()
-        if (kw.isEmpty()) return@coroutineScope browseNovels("玄幻修仙", providerFilter)
+        if (kw.isEmpty()) return@coroutineScope browseNovels("玄幻修仙", providerFilter, selectedProviderIds)
 
-        fun want(pid: String) = providerFilter == "all" || providerFilter == pid
-        val jobs = ArrayList<kotlinx.coroutines.Deferred<List<NovelBookItem>>>()
-
-        if (want(PROVIDER_QIMAO)) {
-            jobs.add(async(threadPoolManager.probeIoDispatcher) {
-                runCatching { searchQimaoNovels(kw) }.getOrDefault(emptyList())
-            })
+        val targetIds: List<String> = when (providerFilter) {
+            PROVIDER_ALL -> {
+                // 全源并发搜：2个高速内置旗舰源 + 按延迟排序的前 24 个可用扫描书源
+                val topScanned = dynamicSourcesMap.entries
+                    .sortedBy { it.value.latencyMs }
+                    .take(24)
+                    .map { it.key }
+                listOf(PROVIDER_QIMAO, PROVIDER_KUWO) + topScanned
+            }
+            PROVIDER_CUSTOM_MULTI -> {
+                selectedProviderIds.toList().ifEmpty { listOf(PROVIDER_QIMAO, PROVIDER_KUWO) }
+            }
+            else -> listOf(providerFilter)
         }
-        if (want(PROVIDER_KUWO)) {
-            jobs.add(async(threadPoolManager.probeIoDispatcher) {
-                runCatching { searchKuwoNovels(kw) }.getOrDefault(emptyList())
-            })
+
+        val sem = Semaphore(10)
+        val partialLock = Any()
+        val partialBuckets = ArrayList<List<NovelBookItem>>()
+
+        val jobs = targetIds.map { pid ->
+            async(threadPoolManager.probeIoDispatcher) {
+                sem.withPermit {
+                    val found = runCatching {
+                        when (pid) {
+                            PROVIDER_QIMAO -> searchQimaoNovels(kw)
+                            PROVIDER_KUWO -> searchKuwoNovels(kw)
+                            else -> {
+                                val dyn = dynamicSourcesMap[pid]
+                                if (dyn != null) DynamicSourceRuleEngine.searchNovels(dyn, kw, httpClient)
+                                else emptyList()
+                            }
+                        }
+                    }.getOrDefault(emptyList())
+                    if (found.isNotEmpty() && onPartialResults != null) {
+                        val mergedNow = synchronized(partialLock) {
+                            partialBuckets.add(found)
+                            interleaveBooks(partialBuckets)
+                        }
+                        onPartialResults(mergedNow)
+                    }
+                    found
+                }
+            }
         }
         interleaveBooks(jobs.awaitAll())
     }
@@ -447,9 +549,14 @@ class NovelEngine(
             }
             chapterCache[book.id]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
 
-            val loaded = when (book.providerId) {
-                PROVIDER_QIMAO -> fetchQimaoChapters(book.sourceBookId)
-                PROVIDER_KUWO -> fetchKuwoChapters(book.sourceBookId)
+            val loaded = when {
+                book.providerId == PROVIDER_QIMAO -> fetchQimaoChapters(book.sourceBookId)
+                book.providerId == PROVIDER_KUWO -> fetchKuwoChapters(book.sourceBookId)
+                DynamicSourceRuleEngine.isDynamicNovelProvider(book.providerId) -> {
+                    val dyn = dynamicSourcesMap[book.providerId]
+                    if (dyn != null) DynamicSourceRuleEngine.loadNovelChapters(dyn, book, httpClient)
+                    else emptyList()
+                }
                 else -> emptyList()
             }
             if (loaded.isNotEmpty()) {
@@ -475,9 +582,14 @@ class NovelEngine(
         book: NovelBookItem,
         chapter: NovelChapterItem
     ): String {
-        return when (book.providerId) {
-            PROVIDER_QIMAO -> fetchQimaoChapterContent(book.sourceBookId, chapter.chapterId)
-            PROVIDER_KUWO -> fetchKuwoChapterContent(book.sourceBookId, chapter.chapterId)
+        return when {
+            book.providerId == PROVIDER_QIMAO -> fetchQimaoChapterContent(book.sourceBookId, chapter.chapterId)
+            book.providerId == PROVIDER_KUWO -> fetchKuwoChapterContent(book.sourceBookId, chapter.chapterId)
+            DynamicSourceRuleEngine.isDynamicNovelProvider(book.providerId) -> {
+                val dyn = dynamicSourcesMap[book.providerId]
+                if (dyn != null) DynamicSourceRuleEngine.loadNovelChapterContent(dyn, chapter, httpClient)
+                else ""
+            }
             else -> ""
         }
     }
@@ -621,6 +733,40 @@ class NovelEngine(
         next
     }
 
+    /**
+     * 对已离线缓存的整本小说执行四层「广告 / 黄色网站 / 平台引流水印 / 跨章植入」智能检测
+     */
+    suspend fun inspectOfflineNovelAds(bookId: String): NovelAdInspectionReport? =
+        withContext(threadPoolManager.cpuParseDispatcher) {
+            val rec = synchronized(offlineLock) {
+                loadOfflineIndexLocked().firstOrNull { it.book.id == bookId }
+            } ?: return@withContext null
+            val bytes = readOfflineFullTxtBytes(bookId) ?: return@withContext null
+            val fullText = String(bytes, StandardCharsets.UTF_8)
+            NovelAdInspectorEngine.inspectDownloadedNovel(rec.book, fullText)
+        }
+
+    /**
+     * 从已离线小说中批量剔除选中的广告/涉黄网址并覆盖更新纯净离线本
+     */
+    suspend fun stripAdsFromOfflineNovel(bookId: String, snippetsToRemove: Set<String>): OfflineNovelRecord? =
+        withContext(threadPoolManager.cpuParseDispatcher) {
+            if (snippetsToRemove.isEmpty()) return@withContext null
+            synchronized(offlineLock) {
+                val records = loadOfflineIndexLocked()
+                val rec = records.firstOrNull { it.book.id == bookId } ?: return@synchronized null
+                val file = File(offlineStorageDir, rec.fileName)
+                if (!file.exists()) return@synchronized null
+                val rawText = file.readText(StandardCharsets.UTF_8)
+                val cleanedText = NovelAdInspectorEngine.stripAdsFromFullBookText(rawText, snippetsToRemove)
+                file.writeText(cleanedText, StandardCharsets.UTF_8)
+                val updated = rec.copy(totalChars = cleanedText.length.toLong(), savedAtMs = System.currentTimeMillis())
+                val nextRecords = records.map { if (it.book.id == bookId) updated else it }
+                saveOfflineIndexLocked(nextRecords)
+                updated
+            }
+        }
+
     private fun parseOfflineChaptersIfExists(bookId: String): List<NovelChapterItem>? {
         val bytes = readOfflineFullTxtBytes(bookId) ?: return null
         val text = String(bytes, StandardCharsets.UTF_8)
@@ -720,7 +866,8 @@ class NovelEngine(
             val obj = el as? JsonObject ?: continue
             val bid = obj.str("id")
             val title = obj.str("original_title").ifBlank { obj.str("title") }.replace(Regex("<[^>]+>"), "")
-            if (bid.isBlank() || title.isBlank() || isAdultTitle(title)) continue
+            if (bid.isBlank() || title.isBlank()) continue
+            val adultFlag = isAdultTitle(title)
             val words = obj.str("words_num").toLongOrNull()?.let { "${it / 10000}万字" } ?: obj.str("ptags")
             out.add(
                 NovelBookItem(
@@ -731,9 +878,10 @@ class NovelEngine(
                     title = title,
                     author = obj.str("original_author").ifBlank { obj.str("author") },
                     coverUrl = obj.str("image_link"),
-                    category = obj.str("ptags").ifBlank { "热门连载" },
+                    category = if (adultFlag) ADULT_GROUP_LABEL else obj.str("ptags").ifBlank { "热门连载" },
                     wordCountText = words,
-                    intro = obj.str("intro")
+                    intro = obj.str("intro"),
+                    isAdult = adultFlag
                 )
             )
         }
@@ -813,7 +961,8 @@ class NovelEngine(
             val obj = el as? JsonObject ?: continue
             val bid = obj.str("book_id")
             val title = obj.str("title")
-            if (bid.isBlank() || title.isBlank() || isAdultTitle(title)) continue
+            if (bid.isBlank() || title.isBlank()) continue
+            val adultFlag = isAdultTitle(title)
             out.add(
                 NovelBookItem(
                     id = "$PROVIDER_KUWO:$bid",
@@ -823,9 +972,10 @@ class NovelEngine(
                     title = title,
                     author = obj.str("author_name"),
                     coverUrl = obj.str("cover_url"),
-                    category = obj.str("category_name").ifBlank { "全本畅读" },
+                    category = if (adultFlag) ADULT_GROUP_LABEL else obj.str("category_name").ifBlank { "全本畅读" },
                     wordCountText = obj.str("words").toLongOrNull()?.let { "${it / 10000}万字" }.orEmpty(),
-                    intro = obj.str("intro")
+                    intro = obj.str("intro"),
+                    isAdult = adultFlag
                 )
             )
         }

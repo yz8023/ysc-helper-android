@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.ysc.helper.YscApplication
 import com.ysc.helper.audio.AudioMediaEngine
 import com.ysc.helper.audio.AudioSeedProvider
+import com.ysc.helper.audio.MusicLyricsEngine
 import com.ysc.helper.comic.ComicReaderEngine
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.duanju.ShortDramaEngine
@@ -18,6 +19,7 @@ import com.ysc.helper.model.AudioSourceSnapshot
 import com.ysc.helper.model.BiecuileExporter
 import com.ysc.helper.model.ComicBookItem
 import com.ysc.helper.model.ComicChapterItem
+import com.ysc.helper.model.ComicLoadedChapterBlock
 import com.ysc.helper.model.ComicReaderSession
 import com.ysc.helper.model.ComicScanSnapshot
 import com.ysc.helper.model.ComicSourceOrigin
@@ -38,14 +40,22 @@ import com.ysc.helper.model.LiveChannelItem
 import com.ysc.helper.model.LiveScanSnapshot
 import com.ysc.helper.model.LocalPackProgress
 import com.ysc.helper.model.MeSubTab
+import com.ysc.helper.model.MusicPlayMode
+import com.ysc.helper.model.NovelAdInspectionReport
+import com.ysc.helper.model.NovelAdOccurrence
 import com.ysc.helper.model.NovelBookItem
 import com.ysc.helper.model.NovelChapterItem
 import com.ysc.helper.model.NovelDownloadProgress
+import com.ysc.helper.model.NovelExactProgress
+import com.ysc.helper.model.NovelLoadedChapterBlock
 import com.ysc.helper.model.NovelReaderSession
 import com.ysc.helper.model.NovelScanSnapshot
+import com.ysc.helper.model.OfflineMusicRecord
 import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ReadHubSubTab
+import com.ysc.helper.model.ReadableSourceOption
+import com.ysc.helper.novel.NovelEngine
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.RepoTreeSorter
@@ -396,7 +406,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var dramaSwitchJob: Job? = null
     private var dramaInitialized = false
 
-    // ==================== 2B. 视听厅：在线听书 & 在线音乐试听 ====================
+    // ==================== 2B. 视听厅：在线听书 & 在线音乐试听/下载/LRC歌词 ====================
+    private val _audiobookProvider = MutableStateFlow(AudioMediaEngine.PROVIDER_ALL)
+    val audiobookProvider: StateFlow<String> = _audiobookProvider.asStateFlow()
+
     private val _audiobookCategory = MutableStateFlow(AudioMediaEngine.AUDIOBOOK_CATEGORIES.first().first)
     val audiobookCategory: StateFlow<String> = _audiobookCategory.asStateFlow()
 
@@ -418,6 +431,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _loadingAlbumTracks = MutableStateFlow(false)
     val loadingAlbumTracks: StateFlow<Boolean> = _loadingAlbumTracks.asStateFlow()
 
+    private val _musicProvider = MutableStateFlow(AudioMediaEngine.PROVIDER_ALL)
+    val musicProvider: StateFlow<String> = _musicProvider.asStateFlow()
+
     private val _musicCategory = MutableStateFlow(AudioMediaEngine.MUSIC_CATEGORIES.first())
     val musicCategory: StateFlow<String> = _musicCategory.asStateFlow()
 
@@ -430,20 +446,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _loadingMusic = MutableStateFlow(false)
     val loadingMusic: StateFlow<Boolean> = _loadingMusic.asStateFlow()
 
+    private val _offlineMusicRecords = MutableStateFlow<List<OfflineMusicRecord>>(audioMediaEngine.getOfflineMusicRecords())
+    val offlineMusicRecords: StateFlow<List<OfflineMusicRecord>> = _offlineMusicRecords.asStateFlow()
+
+    private val _downloadingMusicIds = MutableStateFlow<Set<String>>(emptySet())
+    val downloadingMusicIds: StateFlow<Set<String>> = _downloadingMusicIds.asStateFlow()
+
     private val _audioPlaybackSession = MutableStateFlow<AudioPlaybackSession?>(null)
     val audioPlaybackSession: StateFlow<AudioPlaybackSession?> = _audioPlaybackSession.asStateFlow()
 
+    @Volatile
+    private var pendingMusicExportTrackId: String? = null
     private var audiobookInitialized = false
     private var musicInitialized = false
 
-    // ==================== 3A. 书漫阁：内置漫画搜索、目录与条漫阅读器 ====================
+    // ==================== 3A. 书漫阁：内置+扫描漫画源搜索、目录与连续条漫阅读器 ====================
     private val _comicBooks = MutableStateFlow<List<ComicBookItem>>(emptyList())
     val comicBooks: StateFlow<List<ComicBookItem>> = _comicBooks.asStateFlow()
+
+    private val _comicSourceOptions = MutableStateFlow<List<ReadableSourceOption>>(comicReaderEngine.getAvailableSourceOptions())
+    val comicSourceOptions: StateFlow<List<ReadableSourceOption>> = _comicSourceOptions.asStateFlow()
+
+    private val _selectedComicMultiSourceIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedComicMultiSourceIds: StateFlow<Set<String>> = _selectedComicMultiSourceIds.asStateFlow()
+
+    private val _comicMultiSearchStatus = MutableStateFlow("")
+    val comicMultiSearchStatus: StateFlow<String> = _comicMultiSearchStatus.asStateFlow()
 
     private val _comicReaderCategory = MutableStateFlow(ComicReaderEngine.CAT_HOT)
     val comicReaderCategory: StateFlow<String> = _comicReaderCategory.asStateFlow()
 
-    private val _comicReaderProvider = MutableStateFlow("all")
+    private val _comicReaderProvider = MutableStateFlow(ComicReaderEngine.PROVIDER_ALL)
     val comicReaderProvider: StateFlow<String> = _comicReaderProvider.asStateFlow()
 
     private val _comicReaderKeyword = MutableStateFlow("")
@@ -465,15 +498,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val comicReaderSession: StateFlow<ComicReaderSession?> = _comicReaderSession.asStateFlow()
 
     private var comicReaderInitialized = false
+    private var activeComicSearchJob: Job? = null
 
-    // ==================== 3B. 书漫阁：内置小说搜索、阅读器与整本 TXT 下载 ====================
+    // ==================== 3B. 书漫阁：内置+扫描小说源搜书、阅读器、整本下载与广告检测 ====================
     private val _novelBooks = MutableStateFlow<List<NovelBookItem>>(emptyList())
     val novelBooks: StateFlow<List<NovelBookItem>> = _novelBooks.asStateFlow()
+
+    private val _novelSourceOptions = MutableStateFlow<List<ReadableSourceOption>>(novelEngine.getAvailableSourceOptions())
+    val novelSourceOptions: StateFlow<List<ReadableSourceOption>> = _novelSourceOptions.asStateFlow()
+
+    private val _selectedNovelMultiSourceIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedNovelMultiSourceIds: StateFlow<Set<String>> = _selectedNovelMultiSourceIds.asStateFlow()
+
+    private val _novelMultiSearchStatus = MutableStateFlow("")
+    val novelMultiSearchStatus: StateFlow<String> = _novelMultiSearchStatus.asStateFlow()
 
     private val _novelCategory = MutableStateFlow("玄幻修仙")
     val novelCategory: StateFlow<String> = _novelCategory.asStateFlow()
 
-    private val _novelProviderFilter = MutableStateFlow("all")
+    private val _novelProviderFilter = MutableStateFlow(NovelEngine.PROVIDER_ALL)
     val novelProviderFilter: StateFlow<String> = _novelProviderFilter.asStateFlow()
 
     private val _novelSearchKeyword = MutableStateFlow("")
@@ -500,10 +543,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _offlineNovels = MutableStateFlow<List<OfflineNovelRecord>>(novelEngine.getOfflineNovels())
     val offlineNovels: StateFlow<List<OfflineNovelRecord>> = _offlineNovels.asStateFlow()
 
+    private val _adInspectionReport = MutableStateFlow<NovelAdInspectionReport?>(null)
+    val adInspectionReport: StateFlow<NovelAdInspectionReport?> = _adInspectionReport.asStateFlow()
+
+    private val _inspectingNovelAds = MutableStateFlow(false)
+    val inspectingNovelAds: StateFlow<Boolean> = _inspectingNovelAds.asStateFlow()
+
     @Volatile
     private var pendingTxtExportBookId: String? = null
     private var novelInitialized = false
     private var activeNovelDownloadJob: Job? = null
+    private var activeNovelSearchJob: Job? = null
 
     // ==================== 4. 收藏与我的：整体收藏统计 + 运行日志 ====================
     private val _globalFavorites = MutableStateFlow<List<GlobalFavoriteItem>>(unifiedFavoritesStore.getAllFavorites())
@@ -570,7 +620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var telemetryJob: Job? = null
 
     init {
-        appendLog("系统", "影视仓接口助手 V5.0 全能媒体工作站已启动")
+        appendLog("系统", "影视仓接口助手 V5.1 全能媒体工作站已启动")
         viewModelScope.launch {
             _batchInputText.value = repository.batchInputTextFlow.first()
 
@@ -591,9 +641,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appendLog("直播源", "自动恢复上次直播源快照（可用 ${liveSnap.availableCount} 台）")
             }
 
+            val restoredComic = repository.loadLatestComicSnapshot()
+            if (restoredComic != null) {
+                _comicSnapshot.value = restoredComic
+                comicReaderEngine.registerScannedSources(restoredComic.items)
+                _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                appendLog("漫画源", "自动恢复上次漫画源快照并挂载至书漫阁（可用 ${restoredComic.availableCount} 源）")
+            }
+
+            val restoredNovel = repository.loadLatestNovelSnapshot()
+            if (restoredNovel != null) {
+                _novelScanSnapshot.value = restoredNovel
+                novelEngine.registerScannedSources(restoredNovel.items)
+                _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                appendLog("小说源", "自动恢复上次小说源快照并挂载至书漫阁（可用 ${restoredNovel.availableCount} 源，含🔞成人专组）")
+            }
+
+            val restoredMusic = repository.loadLatestAudioSnapshot(AudioSourceKind.MUSIC)
+            if (restoredMusic != null) {
+                _musicSourceSnapshot.value = restoredMusic
+            }
+
+            val restoredAudiobook = repository.loadLatestAudioSnapshot(AudioSourceKind.AUDIOBOOK)
+            if (restoredAudiobook != null) {
+                _audiobookSourceSnapshot.value = restoredAudiobook
+            }
+
+            val restoredDanmu = repository.loadLatestDanmuSnapshot()
+            if (!restoredDanmu.isNullOrEmpty()) {
+                _danmuSources.value = restoredDanmu
+            }
+
+            _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
             refreshGlobalFavoritesState()
             refreshTelemetryOnce()
         }
+    }
+
+    fun openScanHistory() {
+        _activeTab.value = AppTab.FAVORITES_ME
+        _meSubTab.value = MeSubTab.SCAN_HISTORY
     }
 
     // ==================== 导航切换与按需懒加载 ====================
@@ -605,6 +692,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             AppTab.FAVORITES_ME -> {
                 refreshGlobalFavoritesState()
                 _offlineNovels.value = novelEngine.getOfflineNovels()
+                _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
             }
             AppTab.SOURCE_HUB -> Unit
         }
@@ -628,6 +716,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _meSubTab.value = subTab
         if (subTab == MeSubTab.OFFLINE_SHELF) {
             _offlineNovels.value = novelEngine.getOfflineNovels()
+            _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
         }
     }
 
@@ -1034,10 +1123,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { prog -> _comicProgress.value = prog }
                 )
                 _comicSnapshot.value = snap
+                comicReaderEngine.registerScannedSources(snap.items)
+                _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                runCatching { repository.saveComicSnapshot(snap, cancelled = false) }
                 val yiciOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.YICIYUAN }
                 val legOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.LEGADO }
-                appendLog("漫画源", "检测完成：异次元可用 $yiciOk 条，开源阅读可用 $legOk 条")
-                emitToast("漫画源测速完成：异次元可用 $yiciOk 条 · 开源阅读可用 $legOk 条")
+                appendLog("漫画源", "检测完成并归档历史：异次元可用 $yiciOk 条，开源阅读可用 $legOk 条，已同步至书漫阁")
+                emitToast("漫画源完成：异次元 $yiciOk · 开源阅读 $legOk 条（已自动同步至书漫阁与扫描历史）")
             } catch (_: CancellationException) {
                 _comicProgress.value = _comicProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
                 emitToast("已停止漫画源扫描")
@@ -1092,8 +1184,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { prog -> _novelSourceProgress.value = prog }
                 )
                 _novelScanSnapshot.value = snap
-                appendLog("小说源", "检测完成：可用书源 ${snap.availableCount}/${snap.items.size} 条，拦截违规 ${snap.filteredAdultCount} 条")
-                emitToast("小说源检测完成：可用 ${snap.availableCount} 条（已净化不良源 ${snap.filteredAdultCount} 条）")
+                novelEngine.registerScannedSources(snap.items)
+                _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                runCatching { repository.saveNovelSnapshot(snap, cancelled = false) }
+                val adultCnt = snap.items.count { it.available && it.isAdultGroup }
+                appendLog("小说源", "检测完成并归档历史：可用书源 ${snap.availableCount}/${snap.items.size} 条（含🔞成人专组 $adultCnt 条），已同步至书漫阁")
+                emitToast("小说源检测完成：可用 ${snap.availableCount} 条（含🔞成人专组 $adultCnt 条，已同步书漫阁与历史）")
             } catch (_: CancellationException) {
                 emitToast("已停止小说源扫描")
             } catch (e: Exception) {
@@ -1144,8 +1240,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { prog -> _musicSourceProgress.value = prog }
                 )
                 _musicSourceSnapshot.value = snap
-                appendLog("音乐源", "检测完成：可用洛雪音源 ${snap.availableCount}/${snap.totalCount} 路")
-                emitToast("音乐源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路")
+                runCatching { repository.saveAudioSnapshot(AudioSourceKind.MUSIC, snap, cancelled = false) }
+                appendLog("音乐源", "检测完成并归档历史：可用洛雪音源 ${snap.availableCount}/${snap.totalCount} 路")
+                emitToast("音乐源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路（已归档扫描历史）")
             } catch (_: CancellationException) {
                 emitToast("已停止音乐源检测")
             } catch (e: Exception) {
@@ -1193,8 +1290,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { prog -> _audiobookSourceProgress.value = prog }
                 )
                 _audiobookSourceSnapshot.value = snap
-                appendLog("听书源", "检测完成：可用听书源 ${snap.availableCount}/${snap.totalCount} 路")
-                emitToast("听书源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路")
+                runCatching { repository.saveAudioSnapshot(AudioSourceKind.AUDIOBOOK, snap, cancelled = false) }
+                appendLog("听书源", "检测完成并归档历史：可用听书源 ${snap.availableCount}/${snap.totalCount} 路")
+                emitToast("听书源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路（已归档扫描历史）")
             } catch (_: CancellationException) {
                 emitToast("已停止听书源检测")
             } catch (e: Exception) {
@@ -1230,12 +1328,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _isDanmuProbing.value = true
         appendLog("弹幕库", "开始并发检测悟道者 12 路弹幕 API 节点")
         viewModelScope.launch {
+            val t0 = System.currentTimeMillis()
             try {
                 val list = audioMediaEngine.probeDanmuSources(httpsOnly = settings.value.httpsOnly)
                 _danmuSources.value = list
+                runCatching { repository.saveDanmuSnapshot(list, System.currentTimeMillis() - t0) }
                 val okCnt = list.count { it.available }
-                appendLog("弹幕库", "悟道者弹幕测速完成：在线 $okCnt/${list.size} 路")
-                emitToast("弹幕库测速完成：在线 $okCnt/${list.size} 路，点击任意条即可复制填入影视仓弹幕栏")
+                appendLog("弹幕库", "悟道者弹幕测速完成并归档历史：在线 $okCnt/${list.size} 路")
+                emitToast("弹幕库测速完成：在线 $okCnt/${list.size} 路（已归档至扫描历史）")
             } catch (e: Exception) {
                 emitToast("弹幕测速异常：${e.message}")
             } finally {
@@ -1248,14 +1348,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return prettyJson.encodeToString(_danmuSources.value)
     }
 
-    // ==================== V5.0 书漫阁：内置漫画搜索、目录与条漫阅读器 ====================
+    // ==================== V5.1 书漫阁：内置+已扫描漫画源搜索、目录、提前预加载与连续条漫阅读器 ====================
     fun selectComicReaderCategory(cat: String) {
         _comicReaderCategory.value = cat
         _comicReaderKeyword.value = ""
+        _comicMultiSearchStatus.value = ""
         _loadingComicCatalog.value = true
-        viewModelScope.launch {
+        activeComicSearchJob?.cancel()
+        activeComicSearchJob = viewModelScope.launch {
             val list = runCatching {
-                comicReaderEngine.browseComics(cat, _comicReaderProvider.value)
+                comicReaderEngine.browseComics(
+                    category = cat,
+                    providerFilter = _comicReaderProvider.value,
+                    selectedProviderIds = _selectedComicMultiSourceIds.value
+                )
             }.getOrDefault(emptyList())
             _comicBooks.value = list
             _loadingComicCatalog.value = false
@@ -1268,6 +1374,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else selectComicReaderCategory(_comicReaderCategory.value)
     }
 
+    fun applyComicMultiSources(selectedIds: Set<String>, searchAll: Boolean) {
+        _selectedComicMultiSourceIds.value = selectedIds
+        _comicReaderProvider.value = if (searchAll) {
+            ComicReaderEngine.PROVIDER_ALL
+        } else {
+            ComicReaderEngine.PROVIDER_CUSTOM_MULTI
+        }
+        if (_comicReaderKeyword.value.isNotBlank()) {
+            submitComicReaderSearch()
+        } else {
+            selectComicReaderCategory(_comicReaderCategory.value)
+        }
+    }
+
     fun updateComicReaderKeyword(kw: String) { _comicReaderKeyword.value = kw }
 
     fun submitComicReaderSearch() {
@@ -1276,13 +1396,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectComicReaderCategory(_comicReaderCategory.value)
             return
         }
+        activeComicSearchJob?.cancel()
         _loadingComicCatalog.value = true
-        viewModelScope.launch {
+        _comicBooks.value = emptyList()
+        val provider = _comicReaderProvider.value
+        val selectedSet = _selectedComicMultiSourceIds.value
+        _comicMultiSearchStatus.value = when (provider) {
+            ComicReaderEngine.PROVIDER_ALL -> "正在并发检索全部漫画图源「$kw」..."
+            ComicReaderEngine.PROVIDER_CUSTOM_MULTI -> "正在并发检索自选 ${selectedSet.size} 个图源「$kw」..."
+            else -> "正在检索「$kw」..."
+        }
+        activeComicSearchJob = viewModelScope.launch {
             val list = runCatching {
-                comicReaderEngine.searchComics(kw, _comicReaderProvider.value)
+                comicReaderEngine.searchComics(
+                    keyword = kw,
+                    providerFilter = provider,
+                    selectedProviderIds = selectedSet,
+                    onPartialResults = { partial ->
+                        _comicBooks.value = partial
+                        _comicMultiSearchStatus.value = "正在多图源流式汇总「$kw」· 已实时命中 ${partial.size} 部..."
+                    }
+                )
             }.getOrDefault(emptyList())
             _comicBooks.value = list
             _loadingComicCatalog.value = false
+            _comicMultiSearchStatus.value = "漫画搜索「$kw」完成 · 共命中 ${list.size} 部"
             emitToast("漫画搜索「$kw」命中 ${list.size} 部")
         }
     }
@@ -1319,12 +1457,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .getOrDefault(com.ysc.helper.model.ComicPageSet(emptyList()))
             unifiedFavoritesStore.saveProgress(comic.id, chapter.index, chapter.title)
             refreshGlobalFavoritesState()
+            val blocks = if (pageSet.imageUrls.isNotEmpty()) {
+                listOf(ComicLoadedChapterBlock(chapter, pageSet))
+            } else emptyList()
             _comicReaderSession.value = _comicReaderSession.value?.copy(
                 pageSet = pageSet,
+                loadedBlocks = blocks,
                 loading = false,
                 error = if (pageSet.imageUrls.isEmpty()) "该话暂未解析到有效图床图片，可尝试上/下一话" else ""
             )
+            // 打开当前话后立即在后台静默预热下一话，保证短话也能提前准备就绪
+            val curPos = chList.indexOfFirst { it.chapterId == chapter.chapterId }
+            val nextCh = chList.getOrNull(curPos + 1)
+            if (nextCh != null && pageSet.imageUrls.isNotEmpty()) {
+                launch(threadPoolManager.probeIoDispatcher) {
+                    runCatching { comicReaderEngine.preloadChapterAndWarmImages(comic, nextCh, warmImageCount = 3) }
+                }
+            }
         }
+    }
+
+    /**
+     * 漫画滑到当前已加载末尾前 ≤5 张图时自动调用：提前拉取下一话并无缝续接到连续流底部！
+     */
+    fun preloadAndAppendNextComicChapter() {
+        val sess = _comicReaderSession.value ?: return
+        if (sess.preloadingNext || sess.loading || sess.chapters.isEmpty()) return
+        val lastLoadedChapter = sess.loadedBlocks.lastOrNull()?.chapter ?: sess.currentChapter
+        val lastPos = sess.chapters.indexOfFirst { it.chapterId == lastLoadedChapter.chapterId }
+        if (lastPos < 0 || lastPos + 1 >= sess.chapters.size) return
+        val nextChapter = sess.chapters[lastPos + 1]
+        if (sess.loadedBlocks.any { it.chapter.chapterId == nextChapter.chapterId }) return
+
+        _comicReaderSession.value = sess.copy(preloadingNext = true)
+        viewModelScope.launch {
+            val nextPages = runCatching {
+                comicReaderEngine.preloadChapterAndWarmImages(sess.comic, nextChapter, warmImageCount = 4)
+            }.getOrDefault(com.ysc.helper.model.ComicPageSet(emptyList()))
+            val latest = _comicReaderSession.value ?: return@launch
+            if (latest.comic.id != sess.comic.id) return@launch
+            if (nextPages.imageUrls.isNotEmpty() && latest.loadedBlocks.none { it.chapter.chapterId == nextChapter.chapterId }) {
+                val baseBlocks = latest.loadedBlocks.ifEmpty {
+                    listOf(ComicLoadedChapterBlock(latest.currentChapter, latest.pageSet))
+                }
+                _comicReaderSession.value = latest.copy(
+                    loadedBlocks = baseBlocks + ComicLoadedChapterBlock(nextChapter, nextPages),
+                    preloadingNext = false
+                )
+            } else {
+                _comicReaderSession.value = latest.copy(preloadingNext = false)
+            }
+        }
+    }
+
+    fun onComicViewportChapterChanged(chapter: ComicChapterItem) {
+        val sess = _comicReaderSession.value ?: return
+        if (sess.currentChapter.chapterId == chapter.chapterId) return
+        _comicReaderSession.value = sess.copy(currentChapter = chapter)
+        unifiedFavoritesStore.saveProgress(sess.comic.id, chapter.index, chapter.title)
+        refreshGlobalFavoritesState()
     }
 
     fun switchComicReaderChapter(delta: Int) {
@@ -1366,14 +1557,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         emitToast(if (nowFav) "⭐ 已加入整体收藏：《${comic.title}》" else "已移出收藏：《${comic.title}》")
     }
 
-    // ==================== V5.0 书漫阁：内置小说搜索、阅读与「下载整本 (.txt)」 ====================
+    // ==================== V5.1 书漫阁：内置+扫描小说源搜书、精准断点记忆、整本下载与广告/涉黄检测 ====================
     fun selectNovelCategory(cat: String) {
         _novelCategory.value = cat
         _novelSearchKeyword.value = ""
+        _novelMultiSearchStatus.value = ""
+        if (cat == "__offline_novels__") {
+            _offlineNovels.value = novelEngine.getOfflineNovels()
+            _loadingNovelCatalog.value = false
+            return
+        }
         _loadingNovelCatalog.value = true
-        viewModelScope.launch {
+        activeNovelSearchJob?.cancel()
+        activeNovelSearchJob = viewModelScope.launch {
+            val mappedCat = if (cat == "__adult_novel_sources__") NovelEngine.ADULT_GROUP_LABEL else cat
             val list = runCatching {
-                novelEngine.browseNovels(cat, _novelProviderFilter.value)
+                novelEngine.browseNovels(
+                    category = mappedCat,
+                    providerFilter = _novelProviderFilter.value,
+                    selectedProviderIds = _selectedNovelMultiSourceIds.value
+                )
             }.getOrDefault(emptyList())
             _novelBooks.value = list
             _loadingNovelCatalog.value = false
@@ -1386,6 +1589,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else selectNovelCategory(_novelCategory.value)
     }
 
+    fun applyNovelMultiSources(selectedIds: Set<String>, searchAll: Boolean) {
+        _selectedNovelMultiSourceIds.value = selectedIds
+        _novelProviderFilter.value = if (searchAll) {
+            NovelEngine.PROVIDER_ALL
+        } else {
+            NovelEngine.PROVIDER_CUSTOM_MULTI
+        }
+        if (_novelSearchKeyword.value.isNotBlank()) {
+            submitNovelSearch()
+        } else {
+            selectNovelCategory(_novelCategory.value)
+        }
+    }
+
     fun updateNovelSearchKeyword(kw: String) { _novelSearchKeyword.value = kw }
 
     fun submitNovelSearch() {
@@ -1394,13 +1611,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectNovelCategory(_novelCategory.value)
             return
         }
+        activeNovelSearchJob?.cancel()
         _loadingNovelCatalog.value = true
-        viewModelScope.launch {
+        _novelBooks.value = emptyList()
+        val provider = _novelProviderFilter.value
+        val selectedSet = _selectedNovelMultiSourceIds.value
+        _novelMultiSearchStatus.value = when (provider) {
+            NovelEngine.PROVIDER_ALL -> "正在并发检索全部可用书源「$kw」..."
+            NovelEngine.PROVIDER_CUSTOM_MULTI -> "正在并发检索自选 ${selectedSet.size} 个书源「$kw」..."
+            else -> "正在检索「$kw」..."
+        }
+        activeNovelSearchJob = viewModelScope.launch {
             val list = runCatching {
-                novelEngine.searchNovels(kw, _novelProviderFilter.value)
+                novelEngine.searchNovels(
+                    keyword = kw,
+                    providerFilter = provider,
+                    selectedProviderIds = selectedSet,
+                    onPartialResults = { partial ->
+                        _novelBooks.value = partial
+                        _novelMultiSearchStatus.value = "正在多书源流式汇总「$kw」· 已实时命中 ${partial.size} 本..."
+                    }
+                )
             }.getOrDefault(emptyList())
             _novelBooks.value = list
             _loadingNovelCatalog.value = false
+            _novelMultiSearchStatus.value = "搜书「$kw」完成 · 共命中 ${list.size} 本"
             emitToast("搜书「$kw」共命中 ${list.size} 本")
         }
     }
@@ -1423,13 +1658,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _loadingNovelToc.value = false
     }
 
-    fun openNovelReader(book: NovelBookItem, preferredChapterIndex: Int? = null) {
+    fun openNovelReader(
+        book: NovelBookItem,
+        preferredChapterIndex: Int? = null,
+        explicitCharOffset: Int? = null,
+        highlightSnippet: String = ""
+    ) {
         _selectedNovelForToc.value = null
-        val savedIdx = preferredChapterIndex ?: unifiedFavoritesStore.getProgress(book.id)?.first ?: 0
+        val exactSaved = unifiedFavoritesStore.getNovelExactProgress(book.id)
+        val useExactSaved = explicitCharOffset == null &&
+            (preferredChapterIndex == null || preferredChapterIndex == exactSaved?.chapterIndex)
+        val targetIdx = preferredChapterIndex ?: exactSaved?.chapterIndex ?: 0
+        val initChar = explicitCharOffset ?: (if (useExactSaved) exactSaved?.charOffset ?: 0 else 0)
+        val initPage = if (useExactSaved) exactSaved?.pageIndex ?: 0 else 0
+        val initScrollIdx = if (useExactSaved) exactSaved?.scrollItemIndex ?: 0 else 0
+        val initScrollOff = if (useExactSaved) exactSaved?.scrollItemOffset ?: 0 else 0
+
         _novelReaderSession.value = NovelReaderSession(
             book = book,
             chapters = emptyList(),
-            currentChapter = NovelChapterItem(index = savedIdx, chapterId = "", title = "正在加载章节..."),
+            currentChapter = NovelChapterItem(index = targetIdx, chapterId = "", title = "正在加载章节..."),
+            initialCharOffset = initChar,
+            initialPageIndex = initPage,
+            initialScrollIndex = initScrollIdx,
+            initialScrollOffset = initScrollOff,
+            highlightSnippet = highlightSnippet,
             loading = true
         )
         viewModelScope.launch {
@@ -1437,12 +1690,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (chs.isEmpty()) {
                 _novelReaderSession.value = _novelReaderSession.value?.copy(
                     loading = false,
-                    error = "未能加载该书章节目录，请检查网络或切换书源"
+                    error = "未能加载该书章节目录，可点击下方「搜索其他书源」一键换源"
                 )
                 return@launch
             }
-            val targetCh = chs.getOrNull(savedIdx.coerceIn(0, chs.lastIndex)) ?: chs.first()
-            loadNovelChapterIntoSession(book, chs, targetCh)
+            val targetCh = chs.getOrNull(targetIdx.coerceIn(0, chs.lastIndex)) ?: chs.first()
+            loadNovelChapterIntoSession(
+                book = book,
+                chapters = chs,
+                chapter = targetCh,
+                initialCharOffset = initChar,
+                initialPageIndex = initPage,
+                initialScrollIndex = initScrollIdx,
+                initialScrollOffset = initScrollOff,
+                highlightSnippet = highlightSnippet
+            )
         }
     }
 
@@ -1453,33 +1715,191 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val nextCh = sess.chapters[targetIndex]
-        _novelReaderSession.value = sess.copy(currentChapter = nextCh, loading = true, error = "")
+        // 若后台已提前预缓存了下一章正文，0ms 瞬时无缝切换！
+        val preloaded = sess.preloadedNextChapter?.takeIf { it.chapter.index == nextCh.index && it.contentText.isNotBlank() }
+        if (preloaded != null) {
+            saveNovelExactProgress(nextCh.index, 0, 0, 0, 0)
+            _novelReaderSession.value = sess.copy(
+                currentChapter = nextCh,
+                contentText = preloaded.contentText,
+                preloadedNextChapter = null,
+                initialCharOffset = 0,
+                initialPageIndex = 0,
+                initialScrollIndex = 0,
+                initialScrollOffset = 0,
+                highlightSnippet = "",
+                loading = false,
+                error = "",
+                fromOfflineCache = preloaded.fromOfflineCache
+            )
+            return
+        }
+
+        _novelReaderSession.value = sess.copy(
+            currentChapter = nextCh,
+            initialCharOffset = 0,
+            initialPageIndex = 0,
+            initialScrollIndex = 0,
+            initialScrollOffset = 0,
+            highlightSnippet = "",
+            loading = true,
+            error = ""
+        )
         viewModelScope.launch {
             loadNovelChapterIntoSession(sess.book, sess.chapters, nextCh)
         }
     }
 
+    fun preloadNextNovelChapter() {
+        val sess = _novelReaderSession.value ?: return
+        if (sess.preloadingNext || sess.loading) return
+        val nextIdx = sess.currentChapter.index + 1
+        val nextCh = sess.chapters.getOrNull(nextIdx) ?: return
+        if (sess.preloadedNextChapter?.chapter?.index == nextIdx) return
+
+        _novelReaderSession.value = sess.copy(preloadingNext = true)
+        viewModelScope.launch(threadPoolManager.probeIoDispatcher) {
+            val (text, fromOffline) = runCatching { novelEngine.loadChapterContent(sess.book, nextCh) }
+                .getOrDefault("" to false)
+            val latest = _novelReaderSession.value ?: return@launch
+            if (latest.book.id == sess.book.id) {
+                _novelReaderSession.value = latest.copy(
+                    preloadedNextChapter = if (text.isNotBlank()) NovelLoadedChapterBlock(nextCh, text, fromOffline) else null,
+                    preloadingNext = false
+                )
+            }
+        }
+    }
+
+    fun saveNovelExactProgress(
+        chapterIndex: Int,
+        charOffset: Int,
+        pageIndex: Int,
+        scrollIndex: Int,
+        scrollOffset: Int
+    ) {
+        val sess = _novelReaderSession.value ?: return
+        val chTitle = sess.chapters.getOrNull(chapterIndex)?.title ?: sess.currentChapter.title
+        unifiedFavoritesStore.saveNovelExactProgress(
+            bookId = sess.book.id,
+            exact = NovelExactProgress(
+                chapterIndex = chapterIndex,
+                chapterTitle = chTitle,
+                charOffset = charOffset.coerceAtLeast(0),
+                pageIndex = pageIndex.coerceAtLeast(0),
+                scrollItemIndex = scrollIndex.coerceAtLeast(0),
+                scrollItemOffset = scrollOffset.coerceAtLeast(0),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        refreshGlobalFavoritesState()
+    }
+
+    fun switchCurrentNovelBookSource() {
+        val sess = _novelReaderSession.value ?: return
+        val bookTitle = sess.book.title
+        _novelReaderSession.value = null
+        _activeTab.value = AppTab.READ_HUB
+        _readHubSubTab.value = ReadHubSubTab.NOVEL_READER
+        _novelProviderFilter.value = NovelEngine.PROVIDER_ALL
+        _novelSearchKeyword.value = bookTitle
+        submitNovelSearch()
+    }
+
     private suspend fun loadNovelChapterIntoSession(
         book: NovelBookItem,
         chapters: List<NovelChapterItem>,
-        chapter: NovelChapterItem
+        chapter: NovelChapterItem,
+        initialCharOffset: Int = 0,
+        initialPageIndex: Int = 0,
+        initialScrollIndex: Int = 0,
+        initialScrollOffset: Int = 0,
+        highlightSnippet: String = ""
     ) {
         val (text, fromOffline) = runCatching { novelEngine.loadChapterContent(book, chapter) }
             .getOrDefault("" to false)
-        unifiedFavoritesStore.saveProgress(book.id, chapter.index, chapter.title)
+        unifiedFavoritesStore.saveNovelExactProgress(
+            bookId = book.id,
+            exact = NovelExactProgress(
+                chapterIndex = chapter.index,
+                chapterTitle = chapter.title,
+                charOffset = initialCharOffset,
+                pageIndex = initialPageIndex,
+                scrollItemIndex = initialScrollIndex,
+                scrollItemOffset = initialScrollOffset,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
         refreshGlobalFavoritesState()
         _novelReaderSession.value = NovelReaderSession(
             book = book,
             chapters = chapters,
             currentChapter = chapter,
             contentText = text,
+            initialCharOffset = initialCharOffset,
+            initialPageIndex = initialPageIndex,
+            initialScrollIndex = initialScrollIndex,
+            initialScrollOffset = initialScrollOffset,
+            highlightSnippet = highlightSnippet,
             loading = false,
-            error = if (text.isBlank()) "本章正文加载失败，请点击重试或切换上下章" else "",
+            error = if (text.isBlank()) "本章正文加载失败，可点击「搜索其他书源」一键换源" else "",
             fromOfflineCache = fromOffline
         )
     }
 
     fun closeNovelReader() { _novelReaderSession.value = null }
+
+    // ==================== V5.1 已下载小说广告 & 涉黄网址深度检测与净化 ====================
+    fun inspectOfflineNovelAds(bookId: String) {
+        if (_inspectingNovelAds.value) return
+        _inspectingNovelAds.value = true
+        viewModelScope.launch {
+            val report = runCatching { novelEngine.inspectOfflineNovelAds(bookId) }.getOrNull()
+            _inspectingNovelAds.value = false
+            if (report == null) {
+                emitToast("未找到该书离线缓存文件，请先点击「下载整本」")
+            } else {
+                _adInspectionReport.value = report
+                appendLog(
+                    "广告检测",
+                    "《${report.book.title}》扫描 ${report.scannedChapterCount} 章：合并出 ${report.mergedGroups.size} 类疑似广告（共出现 ${report.totalOccurrenceCount} 次，涉黄/黑产命中 ${report.adultHitCount} 次）"
+                )
+            }
+        }
+    }
+
+    fun dismissAdInspectionReport() {
+        _adInspectionReport.value = null
+    }
+
+    fun jumpToNovelAdOccurrence(book: NovelBookItem, occ: NovelAdOccurrence) {
+        _adInspectionReport.value = null
+        openNovelReader(
+            book = book,
+            preferredChapterIndex = occ.chapterIndex,
+            explicitCharOffset = occ.charOffsetInChapter,
+            highlightSnippet = occ.matchedText.ifBlank { occ.contextSnippet }
+        )
+    }
+
+    fun stripOfflineNovelAds(bookId: String, snippetsToRemove: Set<String>) {
+        if (snippetsToRemove.isEmpty()) {
+            emitToast("请先勾选要清理的广告条目")
+            return
+        }
+        viewModelScope.launch {
+            val updated = runCatching {
+                novelEngine.stripAdsFromOfflineNovel(bookId, snippetsToRemove)
+            }.getOrNull()
+            if (updated != null) {
+                _offlineNovels.value = novelEngine.getOfflineNovels()
+                _adInspectionReport.value = novelEngine.inspectOfflineNovelAds(bookId)
+                emitToast("✅ 已一键净化移除 ${snippetsToRemove.size} 类选中广告并更新本地全本 TXT！")
+            } else {
+                emitToast("净化离线小说时出错")
+            }
+        }
+    }
 
     fun startFullNovelDownload(book: NovelBookItem) {
         if (_novelDownloadProgress.value.running) {
@@ -1579,14 +1999,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         emitToast(if (nowFav) "⭐ 已加入整体收藏：《${book.title}》" else "已移出收藏：《${book.title}》")
     }
 
-    // ==================== V5.0 视听厅：在线听书 & 在线音乐播放控制 ====================
+    // ==================== V5.1 视听厅：双层音源/分类、同步 LRC 歌词、音乐下载与本地导入导出 ====================
+    fun selectAudiobookProvider(provider: String) {
+        _audiobookProvider.value = provider
+        if (_audiobookKeyword.value.isNotBlank()) submitAudiobookSearch()
+        else loadAudiobookCategory(_audiobookCategory.value)
+    }
+
     fun loadAudiobookCategory(catLabel: String) {
         _audiobookCategory.value = catLabel
         _audiobookKeyword.value = ""
         _loadingAudiobooks.value = true
         viewModelScope.launch {
             val list = runCatching {
-                audioMediaEngine.browseListenCatalog(AudioSourceKind.AUDIOBOOK, catLabel)
+                audioMediaEngine.browseListenCatalog(
+                    mode = AudioSourceKind.AUDIOBOOK,
+                    categoryLabel = catLabel,
+                    providerFilter = _audiobookProvider.value
+                )
             }.getOrDefault(emptyList())
             _audiobookItems.value = list
             _loadingAudiobooks.value = false
@@ -1604,7 +2034,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _loadingAudiobooks.value = true
         viewModelScope.launch {
             val list = runCatching {
-                audioMediaEngine.searchListenItems(AudioSourceKind.AUDIOBOOK, kw)
+                audioMediaEngine.searchListenItems(
+                    mode = AudioSourceKind.AUDIOBOOK,
+                    keyword = kw,
+                    providerFilter = _audiobookProvider.value
+                )
             }.getOrDefault(emptyList())
             _audiobookItems.value = list
             _loadingAudiobooks.value = false
@@ -1634,13 +2068,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _loadingAlbumTracks.value = false
     }
 
+    fun selectMusicProvider(provider: String) {
+        _musicProvider.value = provider
+        if (_musicCategory.value == "__offline_music__") {
+            _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
+            return
+        }
+        if (_musicKeyword.value.isNotBlank()) submitMusicSearch()
+        else loadMusicCategory(_musicCategory.value)
+    }
+
     fun loadMusicCategory(catLabel: String) {
         _musicCategory.value = catLabel
         _musicKeyword.value = ""
+        if (catLabel == "__offline_music__") {
+            _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
+            _loadingMusic.value = false
+            return
+        }
         _loadingMusic.value = true
         viewModelScope.launch {
             val list = runCatching {
-                audioMediaEngine.browseListenCatalog(AudioSourceKind.MUSIC, catLabel)
+                audioMediaEngine.browseListenCatalog(
+                    mode = AudioSourceKind.MUSIC,
+                    categoryLabel = catLabel,
+                    providerFilter = _musicProvider.value
+                )
             }.getOrDefault(emptyList())
             _musicItems.value = list
             _loadingMusic.value = false
@@ -1655,10 +2108,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             loadMusicCategory(_musicCategory.value)
             return
         }
+        if (_musicCategory.value == "__offline_music__") {
+            _musicCategory.value = AudioMediaEngine.MUSIC_CATEGORIES.first()
+        }
         _loadingMusic.value = true
         viewModelScope.launch {
             val list = runCatching {
-                audioMediaEngine.searchListenItems(AudioSourceKind.MUSIC, kw)
+                audioMediaEngine.searchListenItems(
+                    mode = AudioSourceKind.MUSIC,
+                    keyword = kw,
+                    providerFilter = _musicProvider.value
+                )
             }.getOrDefault(emptyList())
             _musicItems.value = list
             _loadingMusic.value = false
@@ -1666,31 +2126,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playAudioTrack(track: AudioPlayableItem, queue: List<AudioPlayableItem> = listOf(track)) {
+    fun playAudioTrack(
+        track: AudioPlayableItem,
+        queue: List<AudioPlayableItem> = listOf(track),
+        preserveExpanded: Boolean = true
+    ) {
         _selectedAudioAlbum.value = null
+        val prev = _audioPlaybackSession.value
         val safeQueue = queue.ifEmpty { listOf(track) }
+        val localUri = audioMediaEngine.getOfflineMusicLocalUri(track.id)
+        val initialStream = localUri ?: track.streamUrl
+        val needResolve = initialStream.isBlank()
+        val isMusic = track.kind == AudioSourceKind.MUSIC
+
         _audioPlaybackSession.value = AudioPlaybackSession(
             queue = safeQueue,
             currentTrack = track,
-            resolvedStreamUrl = track.streamUrl,
-            resolving = track.streamUrl.isBlank()
+            resolvedStreamUrl = initialStream,
+            resolving = needResolve,
+            playMode = prev?.playMode ?: MusicPlayMode.SEQUENCE,
+            expandedPlayer = if (preserveExpanded) (prev?.expandedPlayer ?: false) else false,
+            loadingLyrics = isMusic,
+            downloadingTrack = _downloadingMusicIds.value.contains(track.id)
         )
-        if (track.streamUrl.isNotBlank()) return
 
-        viewModelScope.launch {
-            val resolvedUrl = runCatching { audioMediaEngine.resolvePlayableStreamUrl(track) }.getOrNull()
-            if (resolvedUrl.isNullOrBlank()) {
-                _audioPlaybackSession.value = _audioPlaybackSession.value?.copy(
-                    resolving = false,
-                    error = "当前音频源受版权保护或暂不可播，请切换其他曲目"
-                )
-                emitToast("未能解析到直链音频流，请尝试同列表其他音源")
-            } else {
-                _audioPlaybackSession.value = _audioPlaybackSession.value?.copy(
-                    resolvedStreamUrl = resolvedUrl,
-                    resolving = false,
-                    error = ""
-                )
+        if (needResolve) {
+            viewModelScope.launch {
+                val resolvedUrl = runCatching { audioMediaEngine.resolvePlayableStreamUrl(track) }.getOrNull()
+                val cur = _audioPlaybackSession.value ?: return@launch
+                if (cur.currentTrack.id != track.id) return@launch
+                if (resolvedUrl.isNullOrBlank()) {
+                    _audioPlaybackSession.value = cur.copy(
+                        resolving = false,
+                        error = "当前音频源受版权保护或暂不可播，请切换其他曲目"
+                    )
+                    emitToast("未能解析到直链音频流，请尝试同列表其他音源")
+                } else {
+                    _audioPlaybackSession.value = cur.copy(
+                        resolvedStreamUrl = resolvedUrl,
+                        resolving = false,
+                        error = ""
+                    )
+                }
+            }
+        }
+
+        if (isMusic) {
+            viewModelScope.launch {
+                val lrc = runCatching { audioMediaEngine.fetchTrackLyrics(track) }.getOrNull()
+                val cur = _audioPlaybackSession.value ?: return@launch
+                if (cur.currentTrack.id == track.id) {
+                    _audioPlaybackSession.value = cur.copy(
+                        lyrics = lrc,
+                        loadingLyrics = false
+                    )
+                }
             }
         }
     }
@@ -1699,8 +2189,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val sess = _audioPlaybackSession.value ?: return
         if (sess.queue.isEmpty()) return
         val curIdx = sess.queue.indexOfFirst { it.id == sess.currentTrack.id }.coerceAtLeast(0)
-        val nextIdx = (curIdx + delta + sess.queue.size) % sess.queue.size
-        playAudioTrack(sess.queue[nextIdx], sess.queue)
+        val nextIdx = when (sess.playMode) {
+            MusicPlayMode.SHUFFLE -> {
+                if (sess.queue.size <= 1) 0
+                else (sess.queue.indices - curIdx).random()
+            }
+            else -> (curIdx + delta + sess.queue.size) % sess.queue.size
+        }
+        playAudioTrack(sess.queue[nextIdx], sess.queue, preserveExpanded = true)
+    }
+
+    fun selectAudioQueueIndex(index: Int) {
+        val sess = _audioPlaybackSession.value ?: return
+        val target = sess.queue.getOrNull(index) ?: return
+        playAudioTrack(target, sess.queue, preserveExpanded = true)
+    }
+
+    fun cycleAudioPlayMode() {
+        val sess = _audioPlaybackSession.value ?: return
+        val next = when (sess.playMode) {
+            MusicPlayMode.SEQUENCE -> MusicPlayMode.REPEAT_ONE
+            MusicPlayMode.REPEAT_ONE -> MusicPlayMode.SHUFFLE
+            MusicPlayMode.SHUFFLE -> MusicPlayMode.SEQUENCE
+        }
+        _audioPlaybackSession.value = sess.copy(playMode = next)
+    }
+
+    fun setAudioExpandedPlayer(expanded: Boolean) {
+        val sess = _audioPlaybackSession.value ?: return
+        _audioPlaybackSession.value = sess.copy(expandedPlayer = expanded)
+    }
+
+    fun downloadMusicTrack(track: AudioPlayableItem) {
+        if (_downloadingMusicIds.value.contains(track.id)) {
+            emitToast("《${track.title}》正在后台下载中...")
+            return
+        }
+        _downloadingMusicIds.value = _downloadingMusicIds.value + track.id
+        _audioPlaybackSession.value?.let { cur ->
+            if (cur.currentTrack.id == track.id) {
+                _audioPlaybackSession.value = cur.copy(downloadingTrack = true)
+            }
+        }
+        viewModelScope.launch {
+            runCatching {
+                audioMediaEngine.downloadMusicTrackWithLyrics(track) { _ -> }
+            }.onSuccess { rec ->
+                _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
+                val hasLrc = rec.lrcFileName.isNotEmpty()
+                val ext = rec.audioFileName.substringAfterLast('.', "mp3")
+                val lrcNote = if (hasLrc) " + 同步 .lrc 歌词" else ""
+                appendLog("音乐下载", "《${rec.track.title}》音频缓存完成 (${rec.sizeBytes / 1024}KB$lrcNote)")
+                emitToast("✅ 已下载《${rec.track.title}》(${ext.uppercase()}$lrcNote)")
+                // 若正在播放该曲且尚无歌词，重新加载刚保存的歌词
+                val cur = _audioPlaybackSession.value
+                if (cur != null && cur.currentTrack.id == track.id && cur.lyrics == null && hasLrc) {
+                    val freshLrc = runCatching { audioMediaEngine.fetchTrackLyrics(track) }.getOrNull()
+                    _audioPlaybackSession.value = _audioPlaybackSession.value?.copy(lyrics = freshLrc)
+                }
+            }.onFailure { err ->
+                appendLog("音乐下载", "《${track.title}》下载失败：${err.message}", isError = true)
+                emitToast("下载失败：${err.message}")
+            }
+            _downloadingMusicIds.value = _downloadingMusicIds.value - track.id
+            _audioPlaybackSession.value?.let { cur ->
+                if (cur.currentTrack.id == track.id) {
+                    _audioPlaybackSession.value = cur.copy(downloadingTrack = false)
+                }
+            }
+        }
+    }
+
+    fun playOfflineMusicRecord(
+        record: OfflineMusicRecord,
+        allRecords: List<OfflineMusicRecord> = _offlineMusicRecords.value
+    ) {
+        val queue = allRecords.map { rec ->
+            val uri = audioMediaEngine.getOfflineMusicLocalUri(rec.track.id).orEmpty()
+            rec.track.copy(streamUrl = uri.ifBlank { rec.track.streamUrl })
+        }
+        val target = queue.firstOrNull { it.id == record.track.id } ?: record.track
+        playAudioTrack(target, queue, preserveExpanded = true)
+    }
+
+    fun prepareExportOfflineMusic(record: OfflineMusicRecord): String? {
+        val pair = audioMediaEngine.readOfflineMusicBytes(record.track.id)
+        if (pair == null || pair.first.isEmpty()) {
+            emitToast("离线音频缓存不存在")
+            return null
+        }
+        pendingMusicExportTrackId = record.track.id
+        val safeTitle = record.track.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "music" }
+        val safeArtist = record.track.artistOrAuthor.replace(Regex("[\\\\/:*?\"<>|]"), "_").takeIf { it.isNotBlank() }
+        val base = if (safeArtist != null) "$safeArtist - $safeTitle" else safeTitle
+        return "$base.${pair.second}"
+    }
+
+    fun writePendingOfflineMusicToUri(targetUri: Uri) {
+        val tid = pendingMusicExportTrackId ?: return
+        val pair = audioMediaEngine.readOfflineMusicBytes(tid)
+        if (pair == null || pair.first.isEmpty()) {
+            emitToast("本地音频缓存读取失败")
+            return
+        }
+        val bytes = pair.first
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "w")?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: error("无法写入音频文件")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    emitToast("✅ 音频文件已成功保存到手机目录 (${bytes.size / 1024}KB)")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    emitToast("保存音频失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun applyCustomLrcText(rawLrcText: String) {
+        val sess = _audioPlaybackSession.value ?: return
+        val parsed = MusicLyricsEngine.putCustomLrc(sess.currentTrack.id, rawLrcText, "手动导入 .lrc")
+        if (parsed.lines.isEmpty() && parsed.rawLrc.isBlank()) {
+            emitToast("未识别到有效歌词内容")
+            return
+        }
+        _audioPlaybackSession.value = sess.copy(lyrics = parsed, loadingLyrics = false)
+        emitToast("✅ 已加载自定义 LRC 歌词（共 ${parsed.lines.size} 行时间轴）")
+    }
+
+    fun importCustomLrcFromUri(sourceUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val bytes = getApplication<Application>().contentResolver.openInputStream(sourceUri)?.use {
+                    it.readBytes()
+                } ?: error("无法读取该 .lrc 文件")
+                // 兼容 UTF-8 与 GBK 编码的本地 .lrc 文件
+                val utf8 = String(bytes, Charsets.UTF_8)
+                if (utf8.contains('\uFFFD')) String(bytes, java.nio.charset.Charset.forName("GBK")) else utf8
+            }.onSuccess { lrcText ->
+                withContext(Dispatchers.Main) {
+                    applyCustomLrcText(lrcText)
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    emitToast("导入 .lrc 失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun deleteOfflineMusicRecord(record: OfflineMusicRecord) {
+        _offlineMusicRecords.value = audioMediaEngine.deleteOfflineMusic(record.track.id)
+        emitToast("已删除本地下载音乐：《${record.track.title}》")
     }
 
     fun closeAudioPlayer() {
@@ -2136,7 +2781,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     coverUrl = item.coverUrl,
                     category = item.extraTag
                 )
-                openNovelReader(book, item.lastProgressIndex)
+                openNovelReader(book, preferredChapterIndex = null)
             }
             FavoriteCategory.AUDIOBOOK -> {
                 _activeTab.value = AppTab.WATCH_LISTEN
@@ -2176,36 +2821,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== 历史归档与通用导出 / 离线包 / 直播播放器 ====================
+    // ==================== 7大品类全量扫描历史恢复与快照细项检视 ====================
+    suspend fun inspectHistoryDetailItems(entity: ScanHistoryEntity): List<Triple<String, String, Boolean>> {
+        return repository.inspectSnapshotItems(entity)
+    }
+
     fun restoreHistory(entity: ScanHistoryEntity) {
         viewModelScope.launch {
-            if (entity.recordType == ScanHistoryEntity.TYPE_LIVE) {
-                val pair = repository.loadLiveSnapshotById(entity.id) ?: run {
-                    emitToast("直播源快照文件不存在")
-                    return@launch
+            when (entity.recordType) {
+                ScanHistoryEntity.TYPE_LIVE -> {
+                    val pair = repository.loadLiveSnapshotById(entity.id) ?: run {
+                        emitToast("直播源快照文件不存在")
+                        return@launch
+                    }
+                    val (_, liveSnap) = pair
+                    _liveSnapshot.value = liveSnap
+                    _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                    _selectedLiveUrls.value = emptySet()
+                    _bestActiveGroups.value = emptySet()
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.LIVE
+                    emitToast("已恢复直播源检测记录（可用 ${liveSnap.availableCount} 台）")
                 }
-                val (_, liveSnap) = pair
-                _liveSnapshot.value = liveSnap
-                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
-                _selectedLiveUrls.value = emptySet()
-                _bestActiveGroups.value = emptySet()
-                _activeTab.value = AppTab.SOURCE_HUB
-                _sourceHubSubTab.value = SourceHubSubTab.LIVE
-                emitToast("已恢复直播源检测记录")
-            } else {
-                val pair = repository.loadSnapshotById(entity.id) ?: run {
-                    emitToast("影视源快照文件不存在")
-                    return@launch
+
+                ScanHistoryEntity.TYPE_COMIC -> {
+                    val snap = repository.loadComicSnapshotById(entity.id) ?: run {
+                        emitToast("漫画源快照文件不存在")
+                        return@launch
+                    }
+                    _comicSnapshot.value = snap
+                    comicReaderEngine.registerScannedSources(snap.items)
+                    _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.COMIC
+                    emitToast("已恢复漫画源快照（可用 ${snap.availableCount} 源，已同步至书漫阁）")
                 }
-                val (_, snap) = pair
-                _roots.value = RepoTreeSorter.orderTree(snap.roots)
-                _exportedConfig.value = snap.exportedConfig
-                _statistics.value = snap.statistics
-                _expandedNodeIds.value = emptySet()
-                _filterState.value = FilterState(availableOnly = true)
-                _activeTab.value = AppTab.SOURCE_HUB
-                _sourceHubSubTab.value = SourceHubSubTab.VOD
-                emitToast("已恢复影视源验证记录")
+
+                ScanHistoryEntity.TYPE_NOVEL -> {
+                    val snap = repository.loadNovelSnapshotById(entity.id) ?: run {
+                        emitToast("小说源快照文件不存在")
+                        return@launch
+                    }
+                    _novelScanSnapshot.value = snap
+                    novelEngine.registerScannedSources(snap.items)
+                    _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.NOVEL
+                    emitToast("已恢复小说源快照（可用 ${snap.availableCount} 源，已同步至书漫阁）")
+                }
+
+                ScanHistoryEntity.TYPE_MUSIC -> {
+                    val snap = repository.loadAudioSnapshotById(entity.id) ?: run {
+                        emitToast("音乐源快照文件不存在")
+                        return@launch
+                    }
+                    _musicSourceSnapshot.value = snap
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.AUDIO_MUSIC
+                    emitToast("已恢复音乐源快照（可用 ${snap.availableCount} 路）")
+                }
+
+                ScanHistoryEntity.TYPE_AUDIOBOOK -> {
+                    val snap = repository.loadAudioSnapshotById(entity.id) ?: run {
+                        emitToast("听书源快照文件不存在")
+                        return@launch
+                    }
+                    _audiobookSourceSnapshot.value = snap
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.AUDIO_MUSIC
+                    emitToast("已恢复听书源快照（可用 ${snap.availableCount} 路）")
+                }
+
+                ScanHistoryEntity.TYPE_DANMU -> {
+                    val list = repository.loadDanmuSnapshotById(entity.id) ?: run {
+                        emitToast("弹幕库快照文件不存在")
+                        return@launch
+                    }
+                    _danmuSources.value = list
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.WUDAOZHE_DANMU
+                    emitToast("已恢复弹幕库快照（在线 ${list.count { it.available }}/${list.size} 路）")
+                }
+
+                else -> {
+                    val pair = repository.loadSnapshotById(entity.id) ?: run {
+                        emitToast("影视源快照文件不存在")
+                        return@launch
+                    }
+                    val (_, snap) = pair
+                    _roots.value = RepoTreeSorter.orderTree(snap.roots)
+                    _exportedConfig.value = snap.exportedConfig
+                    _statistics.value = snap.statistics
+                    _expandedNodeIds.value = emptySet()
+                    _filterState.value = FilterState(availableOnly = true)
+                    _activeTab.value = AppTab.SOURCE_HUB
+                    _sourceHubSubTab.value = SourceHubSubTab.VOD
+                    emitToast("已恢复影视源验证记录（可用 ${snap.statistics.exportableUniqueCount} 仓）")
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.ysc.helper.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -78,7 +79,8 @@ fun ResultScreen(
     onCopyBclConfig: () -> Unit,
     onExportLocalPackZip: () -> Unit,
     onCopyClanUri: () -> Unit,
-    onCopySingleUrl: (String) -> Unit
+    onCopySingleUrl: (String) -> Unit,
+    collapseUpperControls: Boolean = false
 ) {
     // 严格以用户控制的 expandedNodeIds 作为唯一展开状态数据源
     val flattenedVisibleNodes = remember(filteredTree.visibleRoots, expandedNodeIds) {
@@ -96,57 +98,61 @@ fun ResultScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(10.dp))
+        AnimatedVisibility(visible = !collapseUpperControls) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(modifier = Modifier.height(6.dp))
 
-        // 1. 统计摘要卡片组
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SummaryStatCard(
-                label = "扫描总节点",
-                value = "${statistics.totalNodesScanned}",
-                modifier = Modifier.weight(1f)
-            )
-            SummaryStatCard(
-                label = "去重可用单仓",
-                value = "${statistics.exportableUniqueCount}",
-                highlightColor = StatusOkGreen,
-                modifier = Modifier.weight(1f)
-            )
-            SummaryStatCard(
-                label = "有效多仓",
-                value = "${statistics.availableMultis}",
-                modifier = Modifier.weight(1f)
-            )
-            SummaryStatCard(
-                label = "平均延迟",
-                value = statistics.avgLatencyMs?.let { "${it}ms" } ?: "-",
-                modifier = Modifier.weight(1f)
-            )
+                // 1. 统计摘要卡片组
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SummaryStatCard(
+                        label = "扫描总节点",
+                        value = "${statistics.totalNodesScanned}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryStatCard(
+                        label = "去重可用单仓",
+                        value = "${statistics.exportableUniqueCount}",
+                        highlightColor = StatusOkGreen,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryStatCard(
+                        label = "有效多仓",
+                        value = "${statistics.availableMultis}",
+                        modifier = Modifier.weight(1f)
+                    )
+                    SummaryStatCard(
+                        label = "平均延迟",
+                        value = statistics.avgLatencyMs?.let { "${it}ms" } ?: "-",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // 2. 搜索框
+                OutlinedTextField(
+                    value = filterState.keyword,
+                    onValueChange = onKeywordChange,
+                    placeholder = { Text("搜索线路名称或接口 URL...", fontSize = 13.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (filterState.keyword.isNotEmpty()) {
+                            IconButton(onClick = { onKeywordChange("") }) {
+                                Icon(Icons.Default.Clear, contentDescription = "清空")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 2. 搜索框
-        OutlinedTextField(
-            value = filterState.keyword,
-            onValueChange = onKeywordChange,
-            placeholder = { Text("搜索线路名称或接口 URL...", fontSize = 13.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-                if (filterState.keyword.isNotEmpty()) {
-                    IconButton(onClick = { onKeywordChange("") }) {
-                        Icon(Icons.Default.Clear, contentDescription = "清空")
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         // 3. 筛选标签栏
         Row(
@@ -225,112 +231,114 @@ fun ResultScreen(
             }
         }
 
-        // 4B. 双生态一键复制与文件导出栏（TVBox .json + Biecuile .bcl）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "影视仓:",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            OutlinedButton(
-                onClick = onCopyConfigJson,
-                enabled = canExport,
-                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text("复制JSON", fontSize = 11.sp)
-            }
-            Button(
-                onClick = onExportSaveFile,
-                enabled = canExport,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text("导出.json", fontSize = 11.sp)
-            }
-
-            VerticalDivider(
+        // 4B. 双生态一键复制与文件导出栏（上滑时自动收拢，下滑恢复显示）
+        AnimatedVisibility(visible = !collapseUpperControls) {
+            Row(
                 modifier = Modifier
-                    .height(22.dp)
-                    .padding(horizontal = 2.dp)
-            )
-
-            Text(
-                text = "Biecuile:",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = AccentPurple
-            )
-            OutlinedButton(
-                onClick = onCopyBclConfig,
-                enabled = canExport,
-                border = BorderStroke(
-                    1.dp,
-                    if (canExport) AccentPurple.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                ),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentPurple),
-                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text("复制BCL", fontSize = 11.sp)
-            }
-            Button(
-                onClick = onExportSaveBclFile,
-                enabled = canExport,
-                colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text("导出.bcl", fontSize = 11.sp, color = Color.White)
-            }
-
-            VerticalDivider(
-                modifier = Modifier
-                    .height(22.dp)
-                    .padding(horizontal = 2.dp)
-            )
-
-            Text(
-                text = "离线本地包:",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = StatusOkGreen
-            )
-            Button(
-                onClick = onExportLocalPackZip,
-                enabled = canExport && !localPackProgress.running,
-                colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(13.dp), tint = Color.White)
-                Spacer(modifier = Modifier.width(3.dp))
                 Text(
-                    text = if (localPackProgress.running) "正在打包..." else "打包离线ZIP",
+                    text = "影视仓:",
                     fontSize = 11.sp,
-                    color = Color.White
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
                 )
-            }
-            OutlinedButton(
-                onClick = onCopyClanUri,
-                border = BorderStroke(1.dp, StatusOkGreen.copy(alpha = 0.65f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusOkGreen),
-                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text("复制clan://", fontSize = 11.sp)
+                OutlinedButton(
+                    onClick = onCopyConfigJson,
+                    enabled = canExport,
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("复制JSON", fontSize = 11.sp)
+                }
+                Button(
+                    onClick = onExportSaveFile,
+                    enabled = canExport,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("导出.json", fontSize = 11.sp)
+                }
+
+                VerticalDivider(
+                    modifier = Modifier
+                        .height(22.dp)
+                        .padding(horizontal = 2.dp)
+                )
+
+                Text(
+                    text = "Biecuile:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AccentPurple
+                )
+                OutlinedButton(
+                    onClick = onCopyBclConfig,
+                    enabled = canExport,
+                    border = BorderStroke(
+                        1.dp,
+                        if (canExport) AccentPurple.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AccentPurple),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("复制BCL", fontSize = 11.sp)
+                }
+                Button(
+                    onClick = onExportSaveBclFile,
+                    enabled = canExport,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("导出.bcl", fontSize = 11.sp, color = Color.White)
+                }
+
+                VerticalDivider(
+                    modifier = Modifier
+                        .height(22.dp)
+                        .padding(horizontal = 2.dp)
+                )
+
+                Text(
+                    text = "离线本地包:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = StatusOkGreen
+                )
+                Button(
+                    onClick = onExportLocalPackZip,
+                    enabled = canExport && !localPackProgress.running,
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(13.dp), tint = Color.White)
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = if (localPackProgress.running) "正在打包..." else "打包离线ZIP",
+                        fontSize = 11.sp,
+                        color = Color.White
+                    )
+                }
+                OutlinedButton(
+                    onClick = onCopyClanUri,
+                    border = BorderStroke(1.dp, StatusOkGreen.copy(alpha = 0.65f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusOkGreen),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text("复制clan://", fontSize = 11.sp)
+                }
             }
         }
 

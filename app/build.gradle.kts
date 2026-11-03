@@ -14,8 +14,8 @@ android {
         applicationId = "com.ysc.helper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 500
-        versionName = "5.0.0-native"
+        versionCode = 510
+        versionName = "5.1.0-native"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -107,6 +107,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     implementation(libs.okhttp)
+    implementation(libs.jsoup)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)

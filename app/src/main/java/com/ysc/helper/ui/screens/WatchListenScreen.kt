@@ -2,7 +2,6 @@ package com.ysc.helper.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,14 +18,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -44,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,16 +63,20 @@ import com.ysc.helper.model.AudioPlayableItem
 import com.ysc.helper.model.DramaEpisode
 import com.ysc.helper.model.DramaHubState
 import com.ysc.helper.model.DramaItem
+import com.ysc.helper.model.OfflineMusicRecord
 import com.ysc.helper.model.WatchListenSubTab
+import com.ysc.helper.ui.components.SourceCategoryTwoTierBar
+import com.ysc.helper.ui.components.TierOptionItem
 import com.ysc.helper.ui.theme.AccentPurple
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusOkGreen
 
+const val MUSIC_CATEGORY_OFFLINE = "__offline_music_lib__"
+
 /**
- * V5.0 Tab 2：「视听厅」
- * - 漫短剧与影视（10大绿色引擎：含真果鉴逆向「爱看机器人」28路M3U8直连 + 全果系短剧 + 4大AI漫剧）
- * - 在线听书（博看有声数字馆 6 大正版频道 + 酷我有声直链，支持选集连播与一键收藏）
- * - 在线音乐（酷我全曲MP3直链 + 云音聚合 + AAC高品试听，支持后台边看书边听歌）
+ * V5.1 Tab 2：「视听厅」
+ * - 严格遵守「上排选源 · 下排分类分组」双层隔离布局（Requirement 4）
+ * - 在线音乐全面升级（Requirement 8）：支持选音乐源、全曲播放、一键下载歌曲+同步 LRC 歌词、已下载离线曲库管理与文件导出、点击歌词图标直接展开全屏 LRC 歌词同步舞台
  */
 @Composable
 fun WatchListenScreen(
@@ -94,6 +102,7 @@ fun WatchListenScreen(
     onCopyDramaBclJson: () -> Unit,
     onExportDramaBclFile: () -> Unit,
     // 在线听书
+    audiobookProvider: String,
     audiobookCategory: String,
     audiobookKeyword: String,
     audiobookItems: List<AudioPlayableItem>,
@@ -101,24 +110,37 @@ fun WatchListenScreen(
     selectedAlbum: AudioPlayableItem?,
     albumTracks: List<AudioPlayableItem>,
     loadingAlbumTracks: Boolean,
+    onSelectAudiobookProvider: (String) -> Unit,
     onSelectAudiobookCategory: (String) -> Unit,
     onAudiobookKeywordChange: (String) -> Unit,
     onSubmitAudiobookSearch: () -> Unit,
     onOpenAudioItemOrAlbum: (AudioPlayableItem, List<AudioPlayableItem>) -> Unit,
     onCloseAlbumSheet: () -> Unit,
     onPlayAlbumTrack: (AudioPlayableItem, List<AudioPlayableItem>) -> Unit,
-    // 在线音乐
+    // 在线音乐 + 离线下载曲库 + 歌词
+    musicProvider: String,
     musicCategory: String,
     musicKeyword: String,
     musicItems: List<AudioPlayableItem>,
+    offlineMusicList: List<OfflineMusicRecord>,
+    downloadingMusicIds: Set<String>,
     loadingMusic: Boolean,
+    onSelectMusicProvider: (String) -> Unit,
     onSelectMusicCategory: (String) -> Unit,
     onMusicKeywordChange: (String) -> Unit,
     onSubmitMusicSearch: () -> Unit,
-    onPlayMusicTrack: (AudioPlayableItem, List<AudioPlayableItem>) -> Unit,
+    onPlayMusicTrack: (AudioPlayableItem, List<AudioPlayableItem>, Boolean) -> Unit,
+    onDownloadMusicTrack: (AudioPlayableItem) -> Unit,
+    onPlayOfflineMusic: (OfflineMusicRecord, List<OfflineMusicRecord>) -> Unit,
+    onExportOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onDeleteOfflineMusic: (OfflineMusicRecord) -> Unit,
     // 通用音频收藏
     onToggleAudioFavorite: (AudioPlayableItem) -> Unit
 ) {
+    val offlineTrackIdSet = remember(offlineMusicList) {
+        offlineMusicList.mapTo(HashSet()) { it.track.id }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         // 顶部 3 栏分段胶囊
         Row(
@@ -171,35 +193,80 @@ fun WatchListenScreen(
                     onExportBclFile = onExportDramaBclFile
                 )
 
-                WatchListenSubTab.AUDIOBOOK -> OnlineAudioBrowsePanel(
-                    isAudiobookMode = true,
-                    categories = AudioMediaEngine.AUDIOBOOK_CATEGORIES.map { it.first },
-                    selectedCategory = audiobookCategory,
-                    keyword = audiobookKeyword,
-                    items = audiobookItems,
-                    loading = loadingAudiobooks,
-                    favoriteIds = favoriteIds,
-                    onSelectCategory = onSelectAudiobookCategory,
-                    onKeywordChange = onAudiobookKeywordChange,
-                    onSubmitSearch = onSubmitAudiobookSearch,
-                    onClickItem = { item -> onOpenAudioItemOrAlbum(item, audiobookItems) },
-                    onToggleFavorite = onToggleAudioFavorite
-                )
+                WatchListenSubTab.AUDIOBOOK -> {
+                    val sourceOpts = remember {
+                        AudioMediaEngine.AUDIOBOOK_PROVIDERS.map { (id, name) ->
+                            TierOptionItem(id, name, isAccent = id == AudioMediaEngine.PROVIDER_ALL)
+                        }
+                    }
+                    val catOpts = remember {
+                        AudioMediaEngine.AUDIOBOOK_CATEGORIES.map { TierOptionItem(it.first, it.first) }
+                    }
+                    OnlineAudioBrowsePanel(
+                        isAudiobookMode = true,
+                        sourceOptions = sourceOpts,
+                        selectedSourceId = audiobookProvider,
+                        onSelectSource = onSelectAudiobookProvider,
+                        categoryOptions = catOpts,
+                        selectedCategory = audiobookCategory,
+                        keyword = audiobookKeyword,
+                        items = audiobookItems,
+                        offlineMusicList = emptyList(),
+                        offlineTrackIds = emptySet(),
+                        downloadingTrackIds = emptySet(),
+                        loading = loadingAudiobooks,
+                        favoriteIds = favoriteIds,
+                        onSelectCategory = onSelectAudiobookCategory,
+                        onKeywordChange = onAudiobookKeywordChange,
+                        onSubmitSearch = onSubmitAudiobookSearch,
+                        onClickItem = { item, _ -> onOpenAudioItemOrAlbum(item, audiobookItems) },
+                        onDownloadMusic = {},
+                        onPlayOfflineMusic = {},
+                        onExportOfflineMusic = {},
+                        onDeleteOfflineMusic = {},
+                        onToggleFavorite = onToggleAudioFavorite
+                    )
+                }
 
-                WatchListenSubTab.MUSIC -> OnlineAudioBrowsePanel(
-                    isAudiobookMode = false,
-                    categories = AudioMediaEngine.MUSIC_CATEGORIES,
-                    selectedCategory = musicCategory,
-                    keyword = musicKeyword,
-                    items = musicItems,
-                    loading = loadingMusic,
-                    favoriteIds = favoriteIds,
-                    onSelectCategory = onSelectMusicCategory,
-                    onKeywordChange = onMusicKeywordChange,
-                    onSubmitSearch = onSubmitMusicSearch,
-                    onClickItem = { item -> onPlayMusicTrack(item, musicItems) },
-                    onToggleFavorite = onToggleAudioFavorite
-                )
+                WatchListenSubTab.MUSIC -> {
+                    val sourceOpts = remember {
+                        AudioMediaEngine.MUSIC_PROVIDERS.map { (id, name) ->
+                            TierOptionItem(id, name, isAccent = id == AudioMediaEngine.PROVIDER_ALL)
+                        }
+                    }
+                    val catOpts = remember(offlineMusicList.size) {
+                        AudioMediaEngine.MUSIC_CATEGORIES.map { TierOptionItem(it, it) } +
+                            TierOptionItem(
+                                id = MUSIC_CATEGORY_OFFLINE,
+                                label = "📥已下载(${offlineMusicList.size})",
+                                isAccent = offlineMusicList.isNotEmpty()
+                            )
+                    }
+                    OnlineAudioBrowsePanel(
+                        isAudiobookMode = false,
+                        sourceOptions = sourceOpts,
+                        selectedSourceId = musicProvider,
+                        onSelectSource = onSelectMusicProvider,
+                        categoryOptions = catOpts,
+                        selectedCategory = musicCategory,
+                        keyword = musicKeyword,
+                        items = musicItems,
+                        offlineMusicList = offlineMusicList,
+                        offlineTrackIds = offlineTrackIdSet,
+                        downloadingTrackIds = downloadingMusicIds,
+                        loading = loadingMusic,
+                        favoriteIds = favoriteIds,
+                        onSelectCategory = onSelectMusicCategory,
+                        onKeywordChange = onMusicKeywordChange,
+                        onSubmitSearch = onSubmitMusicSearch,
+                        onClickItem = { item, openLyrics -> onPlayMusicTrack(item, musicItems, openLyrics) },
+                        onDownloadMusic = onDownloadMusicTrack,
+                        onPlayOfflineMusic = { entry -> onPlayOfflineMusic(entry, offlineMusicList) },
+                        onExportOfflineMusic = onExportOfflineMusic,
+                        onDeleteOfflineMusic = onDeleteOfflineMusic,
+                        onToggleFavorite = onToggleAudioFavorite
+                    )
+                }
             }
         }
     }
@@ -266,16 +333,26 @@ fun WatchListenScreen(
 @Composable
 private fun OnlineAudioBrowsePanel(
     isAudiobookMode: Boolean,
-    categories: List<String>,
+    sourceOptions: List<TierOptionItem>,
+    selectedSourceId: String,
+    onSelectSource: (String) -> Unit,
+    categoryOptions: List<TierOptionItem>,
     selectedCategory: String,
     keyword: String,
     items: List<AudioPlayableItem>,
+    offlineMusicList: List<OfflineMusicRecord>,
+    offlineTrackIds: Set<String>,
+    downloadingTrackIds: Set<String>,
     loading: Boolean,
     favoriteIds: Set<String>,
     onSelectCategory: (String) -> Unit,
     onKeywordChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
-    onClickItem: (AudioPlayableItem) -> Unit,
+    onClickItem: (AudioPlayableItem, Boolean) -> Unit,
+    onDownloadMusic: (AudioPlayableItem) -> Unit,
+    onPlayOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onExportOfflineMusic: (OfflineMusicRecord) -> Unit,
+    onDeleteOfflineMusic: (OfflineMusicRecord) -> Unit,
     onToggleFavorite: (AudioPlayableItem) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
@@ -291,7 +368,7 @@ private fun OnlineAudioBrowsePanel(
                 placeholder = {
                     Text(
                         if (isAudiobookMode) "搜有声小说 / 评书 / 国学 / 历史..."
-                        else "搜歌名 / 歌手 / 影视原声（酷我+云音+AAC）...",
+                        else "搜歌名 / 歌手 / 影视原声（支持同步LRC歌词与下载）...",
                         fontSize = 12.sp
                     )
                 },
@@ -324,23 +401,97 @@ private fun OnlineAudioBrowsePanel(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // 分类标签栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            categories.forEach { cat ->
-                FilterChip(
-                    selected = keyword.isBlank() && selectedCategory == cat,
-                    onClick = { onSelectCategory(cat) },
-                    label = { Text(cat, fontSize = 11.5.sp) }
-                )
-            }
-        }
+        // 严格「上排选源 · 下排分类分组」双层选择器（Requirement 4）
+        SourceCategoryTwoTierBar(
+            sourceRowTitle = if (isAudiobookMode) "听书源" else "音乐源",
+            sourceOptions = sourceOptions,
+            selectedSourceId = selectedSourceId,
+            onSelectSource = onSelectSource,
+            categoryRowTitle = "分类",
+            categoryOptions = categoryOptions,
+            selectedCategoryId = if (keyword.isBlank()) selectedCategory else "",
+            onSelectCategory = onSelectCategory
+        )
 
         Spacer(modifier = Modifier.height(6.dp))
+
+        // 离线已下载音乐曲库视图
+        if (!isAudiobookMode && keyword.isBlank() && selectedCategory == MUSIC_CATEGORY_OFFLINE) {
+            if (offlineMusicList.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "尚未下载本地歌曲，点击任意音乐右侧 ⬇ 即可缓存音频与 LRC 歌词",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    contentPadding = PaddingValues(bottom = 20.dp)
+                ) {
+                    items(offlineMusicList, key = { "offline_${it.track.id}" }) { entry ->
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPlayOfflineMusic(entry) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(StatusOkGreen.copy(alpha = 0.15f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = StatusOkGreen)
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.track.title,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val mb = "%.2fMB".format(entry.sizeBytes / 1048576.0)
+                                    val lrcTag = if (entry.lrcFileName.isNotBlank()) "含LRC歌词" else "纯音频"
+                                    Text(
+                                        text = "${entry.track.artistOrAuthor.ifBlank { "未知歌手" }} · ${entry.track.providerName} · $mb · $lrcTag",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = { onExportOfflineMusic(entry) }) {
+                                    Icon(Icons.Default.IosShare, contentDescription = "导出文件", tint = PrimaryBlue)
+                                }
+                                IconButton(onClick = { onDeleteOfflineMusic(entry) }) {
+                                    Icon(
+                                        Icons.Default.DeleteOutline,
+                                        contentDescription = "删除缓存",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                IconButton(onClick = { onPlayOfflineMusic(entry) }) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "离线播放", tint = StatusOkGreen)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
 
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -349,7 +500,7 @@ private fun OnlineAudioBrowsePanel(
         } else if (items.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "暂无结果，请换个关键词搜索或点击上方分类刷新",
+                    text = "暂无结果，请切换上方音源/分类或输入关键词搜索",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                 )
@@ -362,22 +513,24 @@ private fun OnlineAudioBrowsePanel(
             ) {
                 items(items, key = { it.id }) { item ->
                     val isFav = item.id in favoriteIds
+                    val isCached = item.id in offlineTrackIds
+                    val isDownloading = item.id in downloadingTrackIds
                     val badgeColor = if (isAudiobookMode) AccentPurple else PrimaryBlue
                     Card(
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onClickItem(item) }
+                            .clickable { onClickItem(item, false) }
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(badgeColor.copy(alpha = 0.14f)),
                                 contentAlignment = Alignment.Center
@@ -407,18 +560,53 @@ private fun OnlineAudioBrowsePanel(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            IconButton(onClick = { onToggleFavorite(item) }) {
+
+                            if (!isAudiobookMode) {
+                                // 打开全屏同步歌词舞台播放
+                                IconButton(
+                                    onClick = { onClickItem(item, true) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Lyrics,
+                                        contentDescription = "播放并展开歌词",
+                                        tint = PrimaryBlue,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                // 一键下载歌曲 + LRC 歌词
+                                IconButton(
+                                    onClick = { onDownloadMusic(item) },
+                                    enabled = !isDownloading,
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    if (isDownloading) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(
+                                            imageVector = if (isCached) Icons.Default.CheckCircle else Icons.Default.Download,
+                                            contentDescription = "下载歌曲与歌词",
+                                            tint = if (isCached) StatusOkGreen else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            IconButton(onClick = { onToggleFavorite(item) }, modifier = Modifier.size(34.dp)) {
                                 Icon(
                                     imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
                                     contentDescription = "加入整体收藏",
-                                    tint = if (isFav) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                                    tint = if (isFav) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
-                            IconButton(onClick = { onClickItem(item) }) {
+                            IconButton(onClick = { onClickItem(item, false) }, modifier = Modifier.size(34.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.PlayArrow,
                                     contentDescription = "立即播放",
-                                    tint = StatusOkGreen
+                                    tint = StatusOkGreen,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }

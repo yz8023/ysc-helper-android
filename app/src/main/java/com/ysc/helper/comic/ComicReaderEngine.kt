@@ -5,10 +5,15 @@ import com.ysc.helper.engine.ThreadPoolManager
 import com.ysc.helper.model.ComicBookItem
 import com.ysc.helper.model.ComicChapterItem
 import com.ysc.helper.model.ComicPageSet
+import com.ysc.helper.model.ComicSourceItem
+import com.ysc.helper.model.ReadableSourceOption
 import com.ysc.helper.network.ProbeHttpClient
+import com.ysc.helper.parser.DynamicSourceRuleEngine
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -34,6 +39,8 @@ class ComicReaderEngine(
     companion object {
         const val PROVIDER_MKZHAN = "mkzhan"
         const val PROVIDER_BAOZI = "baozimh"
+        const val PROVIDER_ALL = "all"
+        const val PROVIDER_CUSTOM_MULTI = "custom_multi"
 
         const val CAT_HOT = "人气热门"
         const val CAT_LATEST = "最近更新"
@@ -102,57 +109,138 @@ class ComicReaderEngine(
     private var preferredBaoziHost: String = BAOZI_HOSTS.first()
 
     private val chapterListCache = ConcurrentHashMap<String, List<ComicChapterItem>>()
+    private val chapterPagesCache = ConcurrentHashMap<String, ComicPageSet>()
+    private val dynamicSourcesMap = ConcurrentHashMap<String, ComicSourceItem>()
 
     /** 24 MB 上限的内存图片字节缓存，兼顾条漫预加载丝滑度与低内存安全性 */
     private val imageByteCache = object : LruCache<String, ByteArray>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size.coerceAtLeast(1)
     }
 
+    /**
+     * 将「源中心」扫描并验证可用的漫画图源（异次元 + 开源阅读漫画）动态桥接进「书漫阁 -> 看漫画」
+     */
+    fun registerScannedSources(items: List<ComicSourceItem>) {
+        dynamicSourcesMap.clear()
+        for (item in items) {
+            if (DynamicSourceRuleEngine.canExecuteComicRule(item)) {
+                dynamicSourcesMap["${DynamicSourceRuleEngine.COMIC_DYN_PREFIX}${item.id}"] = item
+            }
+        }
+    }
+
+    fun getAvailableSourceOptions(): List<ReadableSourceOption> {
+        val out = ArrayList<ReadableSourceOption>()
+        out.add(ReadableSourceOption(PROVIDER_MKZHAN, "漫客栈高清", group = "内置直连", isBuiltIn = true))
+        out.add(ReadableSourceOption(PROVIDER_BAOZI, "包子漫画", group = "内置多镜像", isBuiltIn = true))
+        val dynSorted = dynamicSourcesMap.entries.sortedBy { it.value.latencyMs }
+        for ((pid, item) in dynSorted) {
+            out.add(
+                ReadableSourceOption(
+                    providerId = pid,
+                    name = item.name,
+                    group = item.origin.label,
+                    isBuiltIn = false,
+                    latencyMs = item.latencyMs
+                )
+            )
+        }
+        return out
+    }
+
     suspend fun browseComics(
         category: String = CAT_HOT,
-        providerFilter: String = "all",
+        providerFilter: String = PROVIDER_ALL,
+        selectedProviderIds: Set<String> = emptySet(),
         page: Int = 1
     ): List<ComicBookItem> = coroutineScope {
-        fun want(pid: String) = providerFilter == "all" || providerFilter == pid
-        val tasks = ArrayList<kotlinx.coroutines.Deferred<List<ComicBookItem>>>()
-
-        if (want(PROVIDER_MKZHAN)) {
-            tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                val order = if (category == CAT_LATEST) "2" else "1"
-                runCatching { fetchMkzRecommend(order = order, page = page) }.getOrDefault(emptyList())
-            })
+        if (DynamicSourceRuleEngine.isDynamicComicProvider(providerFilter)) {
+            val dyn = dynamicSourcesMap[providerFilter] ?: return@coroutineScope emptyList()
+            return@coroutineScope runCatching {
+                DynamicSourceRuleEngine.browseComics(dyn, category, httpClient)
+            }.getOrDefault(emptyList())
         }
-        if (want(PROVIDER_BAOZI)) {
-            tasks.add(async(threadPoolManager.probeIoDispatcher) {
-                val region = when (category) {
-                    CAT_JP -> "jp"
-                    CAT_CN -> "cn"
-                    else -> "all"
+
+        val targetIds = when (providerFilter) {
+            PROVIDER_ALL -> listOf(PROVIDER_MKZHAN, PROVIDER_BAOZI) +
+                dynamicSourcesMap.entries.sortedBy { it.value.latencyMs }.take(8).map { it.key }
+            PROVIDER_CUSTOM_MULTI -> selectedProviderIds.toList().ifEmpty { listOf(PROVIDER_MKZHAN, PROVIDER_BAOZI) }
+            else -> listOf(providerFilter)
+        }
+
+        val sem = Semaphore(6)
+        val tasks = targetIds.map { pid ->
+            async(threadPoolManager.probeIoDispatcher) {
+                sem.withPermit {
+                    when (pid) {
+                        PROVIDER_MKZHAN -> {
+                            val order = if (category == CAT_LATEST) "2" else "1"
+                            runCatching { fetchMkzRecommend(order = order, page = page) }.getOrDefault(emptyList())
+                        }
+                        PROVIDER_BAOZI -> {
+                            val region = when (category) {
+                                CAT_JP -> "jp"
+                                CAT_CN -> "cn"
+                                else -> "all"
+                            }
+                            runCatching { fetchBaoziRecommend(region = region, page = page) }.getOrDefault(emptyList())
+                        }
+                        else -> {
+                            val dyn = dynamicSourcesMap[pid]
+                            if (dyn != null) runCatching { DynamicSourceRuleEngine.browseComics(dyn, category, httpClient) }.getOrDefault(emptyList())
+                            else emptyList()
+                        }
+                    }
                 }
-                runCatching { fetchBaoziRecommend(region = region, page = page) }.getOrDefault(emptyList())
-            })
+            }
         }
         interleaveComics(tasks.awaitAll())
     }
 
     suspend fun searchComics(
         keyword: String,
-        providerFilter: String = "all"
+        providerFilter: String = PROVIDER_ALL,
+        selectedProviderIds: Set<String> = emptySet(),
+        onPartialResults: ((List<ComicBookItem>) -> Unit)? = null
     ): List<ComicBookItem> = coroutineScope {
         val kw = keyword.trim()
-        if (kw.isEmpty()) return@coroutineScope browseComics(CAT_HOT, providerFilter)
+        if (kw.isEmpty()) return@coroutineScope browseComics(CAT_HOT, providerFilter, selectedProviderIds)
 
-        fun want(pid: String) = providerFilter == "all" || providerFilter == pid
-        val jobs = ArrayList<kotlinx.coroutines.Deferred<List<ComicBookItem>>>()
-        if (want(PROVIDER_MKZHAN)) {
-            jobs.add(async(threadPoolManager.probeIoDispatcher) {
-                runCatching { searchMkz(kw) }.getOrDefault(emptyList())
-            })
+        val targetIds = when (providerFilter) {
+            PROVIDER_ALL -> listOf(PROVIDER_MKZHAN, PROVIDER_BAOZI) +
+                dynamicSourcesMap.entries.sortedBy { it.value.latencyMs }.take(18).map { it.key }
+            PROVIDER_CUSTOM_MULTI -> selectedProviderIds.toList().ifEmpty { listOf(PROVIDER_MKZHAN, PROVIDER_BAOZI) }
+            else -> listOf(providerFilter)
         }
-        if (want(PROVIDER_BAOZI)) {
-            jobs.add(async(threadPoolManager.probeIoDispatcher) {
-                runCatching { searchBaozi(kw) }.getOrDefault(emptyList())
-            })
+
+        val sem = Semaphore(8)
+        val partialLock = Any()
+        val partialBuckets = ArrayList<List<ComicBookItem>>()
+
+        val jobs = targetIds.map { pid ->
+            async(threadPoolManager.probeIoDispatcher) {
+                sem.withPermit {
+                    val found = runCatching {
+                        when (pid) {
+                            PROVIDER_MKZHAN -> searchMkz(kw)
+                            PROVIDER_BAOZI -> searchBaozi(kw)
+                            else -> {
+                                val dyn = dynamicSourcesMap[pid]
+                                if (dyn != null) DynamicSourceRuleEngine.searchComics(dyn, kw, httpClient)
+                                else emptyList()
+                            }
+                        }
+                    }.getOrDefault(emptyList())
+                    if (found.isNotEmpty() && onPartialResults != null) {
+                        val merged = synchronized(partialLock) {
+                            partialBuckets.add(found)
+                            interleaveComics(partialBuckets)
+                        }
+                        onPartialResults(merged)
+                    }
+                    found
+                }
+            }
         }
         interleaveComics(jobs.awaitAll())
     }
@@ -160,9 +248,14 @@ class ComicReaderEngine(
     suspend fun loadChapters(comic: ComicBookItem): List<ComicChapterItem> =
         withContext(threadPoolManager.probeIoDispatcher) {
             chapterListCache[comic.id]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
-            val loaded = when (comic.providerId) {
-                PROVIDER_MKZHAN -> fetchMkzChapters(comic.sourceComicId)
-                PROVIDER_BAOZI -> fetchBaoziChapters(comic.sourceComicId)
+            val loaded = when {
+                comic.providerId == PROVIDER_MKZHAN -> fetchMkzChapters(comic.sourceComicId)
+                comic.providerId == PROVIDER_BAOZI -> fetchBaoziChapters(comic.sourceComicId)
+                DynamicSourceRuleEngine.isDynamicComicProvider(comic.providerId) -> {
+                    val dyn = dynamicSourcesMap[comic.providerId]
+                    if (dyn != null) DynamicSourceRuleEngine.loadComicChapters(dyn, comic, httpClient)
+                    else emptyList()
+                }
                 else -> emptyList()
             }
             if (loaded.isNotEmpty()) {
@@ -175,11 +268,43 @@ class ComicReaderEngine(
         comic: ComicBookItem,
         chapter: ComicChapterItem
     ): ComicPageSet = withContext(threadPoolManager.probeIoDispatcher) {
-        when (comic.providerId) {
-            PROVIDER_MKZHAN -> fetchMkzChapterPages(comic.sourceComicId, chapter.chapterId)
-            PROVIDER_BAOZI -> fetchBaoziChapterPages(comic.sourceComicId, chapter)
+        val cacheKey = "${comic.id}|${chapter.chapterId}"
+        chapterPagesCache[cacheKey]?.takeIf { it.imageUrls.isNotEmpty() }?.let { return@withContext it }
+
+        val loaded = when {
+            comic.providerId == PROVIDER_MKZHAN -> fetchMkzChapterPages(comic.sourceComicId, chapter.chapterId)
+            comic.providerId == PROVIDER_BAOZI -> fetchBaoziChapterPages(comic.sourceComicId, chapter)
+            DynamicSourceRuleEngine.isDynamicComicProvider(comic.providerId) -> {
+                val dyn = dynamicSourcesMap[comic.providerId]
+                if (dyn != null) DynamicSourceRuleEngine.loadComicChapterPages(dyn, chapter, httpClient)
+                else ComicPageSet(emptyList())
+            }
             else -> ComicPageSet(emptyList())
         }
+        if (loaded.imageUrls.isNotEmpty()) {
+            if (chapterPagesCache.size > 80) chapterPagesCache.clear()
+            chapterPagesCache[cacheKey] = loaded
+        }
+        loaded
+    }
+
+    /**
+     * 在当前话尚未看完时提前预加载下一话的图页序列，并将前 warmImageCount 张图片提前拉入 24MB LRU 内存缓存
+     */
+    suspend fun preloadChapterAndWarmImages(
+        comic: ComicBookItem,
+        chapter: ComicChapterItem,
+        warmImageCount: Int = 4
+    ): ComicPageSet = coroutineScope {
+        val pageSet = loadChapterPages(comic, chapter)
+        if (pageSet.imageUrls.isNotEmpty()) {
+            pageSet.imageUrls.take(warmImageCount).map { imgUrl ->
+                async(threadPoolManager.probeIoDispatcher) {
+                    runCatching { fetchComicImageBytes(imgUrl, pageSet.referer, pageSet.userAgent) }
+                }
+            }.awaitAll()
+        }
+        pageSet
     }
 
     /**

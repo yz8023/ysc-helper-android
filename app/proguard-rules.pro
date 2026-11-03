@@ -15,8 +15,9 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# OkHttp & Media3
+# OkHttp, Jsoup & Media3
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-dontwarn org.jsoup.**
 -dontwarn androidx.media3.**
 -keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase

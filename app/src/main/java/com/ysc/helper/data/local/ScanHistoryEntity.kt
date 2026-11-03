@@ -35,5 +35,10 @@ data class ScanHistoryEntity(
     companion object {
         const val TYPE_REPO = "REPO_SCAN"
         const val TYPE_LIVE = "LIVE_SCAN"
+        const val TYPE_COMIC = "COMIC_SCAN"
+        const val TYPE_NOVEL = "NOVEL_SCAN"
+        const val TYPE_MUSIC = "MUSIC_SCAN"
+        const val TYPE_AUDIOBOOK = "AUDIOBOOK_SCAN"
+        const val TYPE_DANMU = "DANMU_SCAN"
     }
 }

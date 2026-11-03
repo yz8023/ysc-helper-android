@@ -1,6 +1,13 @@
 package com.ysc.helper.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.ysc.helper.ui.components.SourceCategoryTwoTierBar
+import com.ysc.helper.ui.components.TierOptionItem
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -58,6 +65,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -108,21 +116,33 @@ fun ShortDramaScreen(
     val watchRecordById = remember(state.watchHistory) {
         state.watchHistory.associateBy { it.drama.id }
     }
+    var collapseHeader by remember { mutableStateOf(false) }
+    val nestedScrollConn = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -18f) collapseHeader = true
+                else if (available.y > 18f) collapseHeader = false
+                return Offset.Zero
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .nestedScroll(nestedScrollConn)
             .padding(horizontal = 16.dp)
     ) {
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        // 1. 直连源健康度 + 影视仓一键直连 + TVBox/别催了短剧仓导出卡片
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
+        // 1. 直连源健康度 + 影视仓一键直连 + TVBox/别催了短剧仓导出卡片（上滑自动收拢，下滑恢复）
+        AnimatedVisibility(visible = !collapseHeader) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -257,9 +277,10 @@ fun ShortDramaScreen(
                     }
                 }
             }
+            }
         }
 
-        Spacer(modifier = Modifier.height(7.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         // 2. 多源聚合搜索栏
         Row(
@@ -298,73 +319,58 @@ fun ShortDramaScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(5.dp))
 
-        // 3A. 频道分类 + 我的收藏 + 观看历史栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        // 3. 严格「上排影视源 · 下排分类分组」双层选择器（Requirement 4）
+        val vodSourceOptions = remember {
             listOf(
-                ShortDramaEngine.CATEGORY_MANJU to "漫剧",
-                ShortDramaEngine.CATEGORY_AI to "AI漫剧",
-                ShortDramaEngine.CATEGORY_HOT to "热播短剧",
-                ShortDramaEngine.CATEGORY_FILM to "电影热剧",
-                ShortDramaEngine.CATEGORY_DONGMAN to "国产动漫",
-                ShortDramaEngine.CATEGORY_ALL to "精选推荐",
-                ShortDramaEngine.CATEGORY_FAVORITES to "⭐收藏(${state.favorites.size})",
-                ShortDramaEngine.CATEGORY_HISTORY to "🕒历史(${state.watchHistory.size})"
-            ).forEach { (catKey, label) ->
-                FilterChip(
-                    selected = state.searchKeyword.isBlank() && state.selectedCategory == catKey,
-                    onClick = { onSelectCategory(catKey) },
-                    label = { Text(label, fontSize = 11.sp) }
-                )
-            }
-
-            if (state.selectedCategory == ShortDramaEngine.CATEGORY_HISTORY && state.watchHistory.isNotEmpty()) {
-                TextButton(
-                    onClick = onClearHistory,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(2.dp))
-                    Text("清空历史", fontSize = 11.sp)
+                TierOptionItem("all", "聚合全源", isAccent = true),
+                TierOptionItem(ShortDramaEngine.PROVIDER_BAOFENG, "暴风漫短剧"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_LIANGZI, "量子漫短剧"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_YAGUO, "芽果秒播"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_HEGUO, "河果720P"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_MAOGUO, "猫果秒播"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_FEIFAN, "非凡分集"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_ZY360, "360爽文"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_XINGGUO, "星果精选"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_HONGGUO, "红果片单"),
+                TierOptionItem(ShortDramaEngine.PROVIDER_IKANBOT, "🤖爱看机器人")
+            )
+        }
+        val vodCategoryOptions = remember(state.favorites.size, state.watchHistory.size) {
+            listOf(
+                TierOptionItem(ShortDramaEngine.CATEGORY_MANJU, "漫剧"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_AI, "AI漫剧"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_HOT, "热播短剧"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_FILM, "电影热剧"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_DONGMAN, "国产动漫"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_ALL, "精选推荐"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_FAVORITES, "⭐收藏(${state.favorites.size})"),
+                TierOptionItem(ShortDramaEngine.CATEGORY_HISTORY, "🕒历史(${state.watchHistory.size})")
+            )
+        }
+        SourceCategoryTwoTierBar(
+            sourceRowTitle = "影视源",
+            sourceOptions = vodSourceOptions,
+            selectedSourceId = state.selectedProviderFilter,
+            onSelectSource = onSelectProvider,
+            categoryRowTitle = "分类",
+            categoryOptions = vodCategoryOptions,
+            selectedCategoryId = if (state.searchKeyword.isBlank()) state.selectedCategory else "",
+            onSelectCategory = onSelectCategory,
+            trailingSourceAction = if (state.selectedCategory == ShortDramaEngine.CATEGORY_HISTORY && state.watchHistory.isNotEmpty()) {
+                {
+                    TextButton(
+                        onClick = onClearHistory,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text("清空历史", fontSize = 11.sp)
+                    }
                 }
-            }
-        }
-
-        // 3B. 9 大绿色引擎源筛选栏
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            listOf(
-                "all" to "聚合全源",
-                ShortDramaEngine.PROVIDER_BAOFENG to "暴风漫短剧",
-                ShortDramaEngine.PROVIDER_LIANGZI to "量子漫短剧",
-                ShortDramaEngine.PROVIDER_YAGUO to "芽果秒播",
-                ShortDramaEngine.PROVIDER_HEGUO to "河果720P",
-                ShortDramaEngine.PROVIDER_MAOGUO to "猫果秒播",
-                ShortDramaEngine.PROVIDER_FEIFAN to "非凡分集",
-                ShortDramaEngine.PROVIDER_ZY360 to "360爽文",
-                ShortDramaEngine.PROVIDER_XINGGUO to "星果精选",
-                ShortDramaEngine.PROVIDER_HONGGUO to "红果片单",
-                ShortDramaEngine.PROVIDER_IKANBOT to "🤖爱看机器人"
-            ).forEach { (pid, label) ->
-                FilterChip(
-                    selected = state.selectedProviderFilter == pid,
-                    onClick = { onSelectProvider(pid) },
-                    label = { Text(label, fontSize = 11.sp) }
-                )
-            }
-        }
+            } else null
+        )
 
         // 4. 剧集列表
         if (state.dramas.isEmpty()) {
