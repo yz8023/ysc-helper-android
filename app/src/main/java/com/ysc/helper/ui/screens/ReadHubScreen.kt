@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,8 +31,10 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileDownloadDone
 import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -49,13 +52,17 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -161,6 +168,7 @@ fun ReadHubScreen(
     onJumpToNovelAdOccurrence: (NovelBookItem, NovelAdOccurrence) -> Unit,
     onStripOfflineNovelAds: (String, Set<String>) -> Unit,
     onDismissAdInspectionReport: () -> Unit,
+    onDeleteOfflineNovel: (String) -> Unit,
     onToggleNovelFavorite: (NovelBookItem) -> Unit
 ) {
     val offlineBookIds = remember(offlineNovels) { offlineNovels.mapTo(HashSet()) { it.book.id } }
@@ -248,6 +256,7 @@ fun ReadHubScreen(
                     onCancelDownload = onCancelFullNovelDownload,
                     onExportOfflineTxt = onExportOfflineNovelTxt,
                     onInspectOfflineAds = onInspectOfflineNovelAds,
+                    onDeleteOfflineNovel = onDeleteOfflineNovel,
                     onToggleFavorite = onToggleNovelFavorite
                 )
             }
@@ -290,16 +299,22 @@ fun ReadHubScreen(
         )
     }
 
-    // 漫画章节选择弹窗
+    // 漫画章节选择弹窗（V5.2 增强：千话长篇支持关键词筛选 + 百分比滑条极速跳话）
     if (selectedComicForToc != null) {
         var reverseOrder by remember { mutableStateOf(false) }
-        val displayChapters = remember(comicChapters, reverseOrder) {
-            if (reverseOrder) comicChapters.asReversed() else comicChapters
+        var tocFilter by remember { mutableStateOf("") }
+        var jumpFraction by remember { mutableFloatStateOf(0f) }
+        val tocListState = rememberLazyListState()
+        val tocScope = rememberCoroutineScope()
+        val displayChapters = remember(comicChapters, reverseOrder, tocFilter) {
+            val base = if (reverseOrder) comicChapters.asReversed() else comicChapters
+            val kw = tocFilter.trim()
+            if (kw.isEmpty()) base else base.filter { it.title.contains(kw, ignoreCase = true) }
         }
         Dialog(onDismissRequest = onCloseComicToc) {
             Card(
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp)
+                modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(
@@ -310,7 +325,7 @@ fun ReadHubScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(selectedComicForToc.title, fontWeight = FontWeight.ExtraBold, fontSize = 15.sp, maxLines = 1)
                             Text(
-                                "${selectedComicForToc.providerName} · 共 ${comicChapters.size} 话（阅读中自动预加载下一话）",
+                                "${selectedComicForToc.providerName} · 共 ${comicChapters.size} 话（首屏并发预热 + 滑底自动续话）",
                                 fontSize = 11.5.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                             )
@@ -338,8 +353,48 @@ fun ReadHubScreen(
                         ) {
                             Text("🎨 从第 1 话开始连续阅读（${comicChapters.first().title}）", fontWeight = FontWeight.Bold)
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+                        if (comicChapters.size >= 25) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = tocFilter,
+                                onValueChange = { tocFilter = it },
+                                placeholder = { Text("搜话数或标题（如 300）...", fontSize = 11.5.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (tocFilter.isBlank() && displayChapters.size > 1) {
+                                val targetIdx = (jumpFraction * (displayChapters.size - 1)).toInt()
+                                    .coerceIn(0, displayChapters.lastIndex)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "快跳: ${displayChapters[targetIdx].title}",
+                                        fontSize = 11.sp,
+                                        color = PrimaryBlue,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.width(110.dp)
+                                    )
+                                    Slider(
+                                        value = jumpFraction,
+                                        onValueChange = { f ->
+                                            jumpFraction = f
+                                            val idx = (f * (displayChapters.size - 1)).toInt()
+                                                .coerceIn(0, displayChapters.lastIndex)
+                                            tocScope.launch { tocListState.scrollToItem(idx) }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LazyColumn(
+                            state = tocListState,
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
                             items(displayChapters, key = { it.chapterId }) { ch ->
                                 Row(
                                     modifier = Modifier
@@ -659,8 +714,10 @@ private fun NovelBrowseAndDownloadPanel(
     onCancelDownload: () -> Unit,
     onExportOfflineTxt: (String) -> Unit,
     onInspectOfflineAds: (String) -> Unit,
+    onDeleteOfflineNovel: (String) -> Unit,
     onToggleFavorite: (NovelBookItem) -> Unit
 ) {
+    val offlineRecordMap = remember(offlineRecords) { offlineRecords.associateBy { it.book.id } }
     val adultSources = remember(sourceOptions) { sourceOptions.filter { it.isAdult } }
     val sourceVisibleOptions = remember(sourceOptions, selectedCategory) {
         if (selectedCategory == NOVEL_CATEGORY_ADULT_GROUP && adultSources.isNotEmpty()) {
@@ -902,6 +959,10 @@ private fun NovelBrowseAndDownloadPanel(
                 items(displayBooks, key = { it.id }) { book ->
                     val isFav = book.id in favoriteIds
                     val isOffline = book.id in offlineBookIds
+                    val offlineRec = offlineRecordMap[book.id]
+                    val looksLegacyEmptyShell = offlineRec != null &&
+                        offlineRec.chapterCount >= 4 &&
+                        (offlineRec.totalChars / offlineRec.chapterCount.coerceAtLeast(1)) < 220L
                     Card(
                         shape = RoundedCornerShape(13.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -956,25 +1017,36 @@ private fun NovelBrowseAndDownloadPanel(
                                 )
                             }
 
+                            if (looksLegacyEmptyShell) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "⚠️ 检测到旧版空壳缓存（如误用漫画源导致缺正文），点击右侧「换源修复」自动匹配真文字书源重下",
+                                    fontSize = 11.sp,
+                                    color = StatusBadRed,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Button(
                                     onClick = { onReadBook(book) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text(
-                                        text = if (isOffline) "📖 继续阅读" else "📖 在线阅读",
+                                        text = if (isOffline) "📖 阅读" else "📖 在线阅读",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
                                 OutlinedButton(
                                     onClick = { onOpenToc(book) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(2.dp))
@@ -982,24 +1054,48 @@ private fun NovelBrowseAndDownloadPanel(
                                 }
                                 if (isOffline) {
                                     OutlinedButton(
+                                        onClick = { onDownloadFullBook(book) },
+                                        enabled = !downloadProgress.running,
+                                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = if (looksLegacyEmptyShell) "换源修复" else "重下",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    OutlinedButton(
                                         onClick = { onInspectOfflineAds(book.id) },
                                         enabled = !inspectingAds,
                                         border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.55f)),
                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626)),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Default.Policy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Icon(Icons.Default.Policy, contentDescription = null, modifier = Modifier.size(13.dp))
                                         Spacer(modifier = Modifier.width(2.dp))
                                         Text("查广告", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                     Button(
                                         onClick = { onExportOfflineTxt(book.id) },
                                         colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Default.FileDownloadDone, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
+                                        Icon(Icons.Default.FileDownloadDone, contentDescription = null, modifier = Modifier.size(13.dp), tint = Color.White)
                                         Spacer(modifier = Modifier.width(2.dp))
                                         Text("导出", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteOfflineNovel(book.id) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "删除离线缓存",
+                                            tint = StatusBadRed.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
                                     }
                                 } else {
                                     OutlinedButton(

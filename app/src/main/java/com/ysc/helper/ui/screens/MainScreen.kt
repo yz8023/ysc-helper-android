@@ -216,7 +216,7 @@ fun MainScreen(
                     title = {
                         Column {
                             Text(
-                                text = "影视仓接口助手 V5.1.1",
+                                text = "影视仓接口助手 V5.2.0",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 18.sp
                             )
@@ -591,6 +591,7 @@ fun MainScreen(
                         onJumpToNovelAdOccurrence = viewModel::jumpToNovelAdOccurrence,
                         onStripOfflineNovelAds = viewModel::stripOfflineNovelAds,
                         onDismissAdInspectionReport = viewModel::dismissAdInspectionReport,
+                        onDeleteOfflineNovel = viewModel::deleteOfflineNovel,
                         onToggleNovelFavorite = viewModel::toggleNovelFavorite
                     )
 

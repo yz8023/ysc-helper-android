@@ -82,8 +82,8 @@ class ProbeHttpClient(
     private val sharedConnectionPool = ConnectionPool(64, 2, TimeUnit.MINUTES)
 
     private val okHttpDispatcher = Dispatcher(threadPoolManager.networkDispatcherExecutor).apply {
-        maxRequests = 128
-        maxRequestsPerHost = 16
+        maxRequests = 160
+        maxRequestsPerHost = 24
     }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -98,6 +98,21 @@ class ProbeHttpClient(
         .readTimeout(6000, TimeUnit.MILLISECONDS)
         .callTimeout(8500, TimeUnit.MILLISECONDS)
         .build()
+
+    // 按 (connectTimeoutMs, readTimeoutMs) 复用轻量派生 Client，消除每张漫画图重复构建 OkHttpClient 的开销
+    private val timeoutClientCache = java.util.concurrent.ConcurrentHashMap<Long, OkHttpClient>()
+
+    private fun obtainClient(connectTimeoutMs: Long, readTimeoutMs: Long): OkHttpClient {
+        val key = (connectTimeoutMs shl 32) xor (readTimeoutMs and 0xFFFFFFFFL)
+        return timeoutClientCache.getOrPut(key) {
+            if (timeoutClientCache.size > 32) timeoutClientCache.clear()
+            client.newBuilder()
+                .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+                .callTimeout(connectTimeoutMs + readTimeoutMs + 1500L, TimeUnit.MILLISECONDS)
+                .build()
+        }
+    }
 
     /**
      * 为内置 Media3 ExoPlayer 直播播放器创建共享连接池与防 SSRF 的流媒体 OkHttpClient（callTimeout = 0 允许无限持续观看）
@@ -147,11 +162,7 @@ class ProbeHttpClient(
         }
         val valid = validation as UrlSecurityValidator.ValidationResult.Valid
 
-        val callClient = client.newBuilder()
-            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
-            .callTimeout(connectTimeoutMs + readTimeoutMs + 1500L, TimeUnit.MILLISECONDS)
-            .build()
+        val callClient = obtainClient(connectTimeoutMs, readTimeoutMs)
 
         val reqBuilder = Request.Builder()
             .url(valid.asciiUrl)

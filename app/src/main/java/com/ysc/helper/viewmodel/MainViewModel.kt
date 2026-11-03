@@ -1482,6 +1482,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val pageSet = runCatching { comicReaderEngine.loadChapterPages(comic, chapter) }
                 .getOrDefault(com.ysc.helper.model.ComicPageSet(emptyList()))
+            // 拿到章节图列表第 0 毫秒立即启动 6 路并发首屏 8 页预热，无需等 LazyColumn 渲染才逐张发起请求！
+            if (pageSet.imageUrls.isNotEmpty()) {
+                comicReaderEngine.warmImageRange(
+                    urls = pageSet.imageUrls,
+                    startIndex = 0,
+                    count = 8,
+                    referer = pageSet.referer,
+                    userAgent = pageSet.userAgent
+                )
+            }
             unifiedFavoritesStore.saveProgress(comic.id, chapter.index, chapter.title)
             refreshGlobalFavoritesState()
             val blocks = if (pageSet.imageUrls.isNotEmpty()) {
@@ -1493,12 +1503,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loading = false,
                 error = if (pageSet.imageUrls.isEmpty()) "该话暂未解析到有效图床图片，可尝试上/下一话" else ""
             )
-            // 打开当前话后立即在后台静默预热下一话，保证短话也能提前准备就绪
+            // 打开当前话后立即在后台静默预热下一话首屏，保证短话也能提前准备就绪
             val curPos = chList.indexOfFirst { it.chapterId == chapter.chapterId }
             val nextCh = chList.getOrNull(curPos + 1)
             if (nextCh != null && pageSet.imageUrls.isNotEmpty()) {
                 launch(threadPoolManager.probeIoDispatcher) {
-                    runCatching { comicReaderEngine.preloadChapterAndWarmImages(comic, nextCh, warmImageCount = 3) }
+                    runCatching { comicReaderEngine.preloadChapterAndWarmImages(comic, nextCh, warmImageCount = 6) }
                 }
             }
         }
@@ -1963,8 +1973,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onProgress = { prog -> _novelDownloadProgress.value = prog }
                 )
                 _offlineNovels.value = novelEngine.getOfflineNovels()
-                appendLog("整本下载", "《${book.title}》全本 ${rec.chapterCount} 章缓存完成 (${rec.totalChars / 10000}万字)")
-                emitToast("✅《${book.title}》整本 ${rec.chapterCount} 章已离线缓存！可断网秒读或导出 .txt")
+                val switchedNote = if (rec.book.providerId != book.providerId) {
+                    "（原源无有效文字，已自动换源至「${rec.book.providerName}」）"
+                } else ""
+                appendLog("整本下载", "《${rec.book.title}》全本 ${rec.chapterCount} 章缓存完成 (${(rec.totalChars / 10000L).coerceAtLeast(1L)}万字)$switchedNote")
+                emitToast("✅《${rec.book.title}》整本 ${rec.chapterCount} 章已离线缓存$switchedNote！")
             } catch (_: CancellationException) {
                 _novelDownloadProgress.value = NovelDownloadProgress(running = false, statusText = "已取消整本下载")
                 emitToast("已取消整本下载")

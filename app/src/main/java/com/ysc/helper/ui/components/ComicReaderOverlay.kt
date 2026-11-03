@@ -1,6 +1,8 @@
 package com.ysc.helper.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -74,10 +76,37 @@ import com.ysc.helper.model.ComicReaderSession
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusOkGreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 轻量级带防盗链 Referer / User-Agent 与自动降采样保护的 Compose 网络图片组件
+ * 28MB 内存级已解码 ImageBitmap LRU 缓存 + 页面宽高比记忆池：
+ * 1. 条漫页默认使用 RGB_565 解码（内存减半、解码速度翻倍）；
+ * 2. 上下回滑已看过的页面或网格封面时，首帧 0ms 同步命中直接渲染，彻底消除二次转圈与重解码卡顿！
+ */
+private object DecodedComicBitmapPool {
+    private val bitmapLru = object : LruCache<String, ImageBitmap>(28 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            return (value.width * value.height * 2).coerceAtLeast(1024)
+        }
+    }
+    val ratioCache = ConcurrentHashMap<String, Float>()
+
+    fun get(key: String): ImageBitmap? = synchronized(bitmapLru) { bitmapLru.get(key) }
+
+    fun put(key: String, bmp: ImageBitmap) {
+        synchronized(bitmapLru) { bitmapLru.put(key, bmp) }
+        if (bmp.width > 0 && bmp.height > 0) {
+            if (ratioCache.size > 2000) ratioCache.clear()
+            ratioCache[key] = bmp.width.toFloat() / bmp.height.toFloat()
+        }
+    }
+}
+
+/**
+ * 轻量级带防盗链 Referer / User-Agent、双层缓存瞬时命中与自动降采样保护的 Compose 网络图片组件
  */
 @Composable
 fun AsyncRefererImage(
@@ -87,19 +116,31 @@ fun AsyncRefererImage(
     fetchBytes: suspend (url: String, referer: String, ua: String) -> ByteArray?,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    maxDecodeWidthPx: Int = 1440,
-    isComicPage: Boolean = false
+    maxDecodeWidthPx: Int = 0,
+    isComicPage: Boolean = false,
+    pageHintLabel: String = ""
 ) {
     var retryToken by remember(imageUrl) { mutableIntStateOf(0) }
+    val targetMaxWidth = if (maxDecodeWidthPx > 0) maxDecodeWidthPx else if (isComicPage) 1280 else 480
+    val cacheKey = "$targetMaxWidth|$imageUrl"
+    val memHit = remember(cacheKey, retryToken) {
+        if (retryToken == 0 && imageUrl.isNotBlank()) DecodedComicBitmapPool.get(cacheKey) else null
+    }
 
     val decodeState by produceState<Pair<ImageBitmap?, Boolean>>(
-        initialValue = null to true,
-        key1 = imageUrl,
+        initialValue = if (memHit != null) (memHit to false) else (null to imageUrl.isNotBlank()),
+        key1 = cacheKey,
         key2 = retryToken
     ) {
         if (imageUrl.isBlank()) {
             value = null to false
             return@produceState
+        }
+        if (retryToken == 0) {
+            DecodedComicBitmapPool.get(cacheKey)?.let { hit ->
+                value = hit to false
+                return@produceState
+            }
         }
         value = null to true
         val bytes = runCatching { fetchBytes(imageUrl, referer, userAgent) }.getOrNull()
@@ -109,18 +150,25 @@ fun AsyncRefererImage(
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                     var sample = 1
-                    while (bounds.outWidth / sample > maxDecodeWidthPx) {
+                    while (bounds.outWidth / sample > targetMaxWidth) {
                         sample *= 2
                     }
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = if (isComicPage) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+                    }
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
                 }.getOrNull()
             }
         } else null
+        if (bmp != null) {
+            DecodedComicBitmapPool.put(cacheKey, bmp)
+        }
         value = bmp to false
     }
 
     val (bitmap, loading) = decodeState
+    val knownRatio = DecodedComicBitmapPool.ratioCache[cacheKey]
     when {
         bitmap != null -> {
             val ratio = remember(bitmap) {
@@ -139,11 +187,24 @@ fun AsyncRefererImage(
             )
         }
         loading -> {
+            val placeholderMod = if (isComicPage) {
+                if (knownRatio != null && knownRatio > 0.05f) {
+                    modifier.fillMaxWidth().aspectRatio(knownRatio)
+                } else {
+                    modifier.fillMaxWidth().height(260.dp)
+                }
+            } else modifier
             Box(
-                modifier = if (isComicPage) modifier.fillMaxWidth().height(260.dp) else modifier,
+                modifier = placeholderMod,
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = StatusOkGreen)
+                    if (isComicPage && pageHintLabel.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(pageHintLabel, fontSize = 11.sp, color = Color.White.copy(alpha = 0.62f))
+                    }
+                }
             }
         }
         else -> {
@@ -260,22 +321,27 @@ fun ComicReaderOverlay(
         derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
     }
 
-    // 1. 当前页向后 3 张图提前预取进 LRU 内存池（看图零转圈）
+    // 1. 当前页向后 8 张图并发滑窗提前预热（由底层单飞池托管，快速滑动绝不中断正在下载的图片流！）
     LaunchedEffect(lastVisibleIdx, streamEntries.size) {
         if (streamEntries.isEmpty()) return@LaunchedEffect
         val start = (lastVisibleIdx + 1).coerceAtLeast(0)
-        val end = (lastVisibleIdx + 4).coerceAtMost(streamEntries.lastIndex)
-        for (i in start..end) {
-            val entry = streamEntries.getOrNull(i) as? ComicStreamEntry.PageImage ?: continue
-            runCatching { fetchImageBytes(entry.imageUrl, entry.referer, entry.userAgent) }
+        val end = (lastVisibleIdx + 8).coerceAtMost(streamEntries.lastIndex)
+        if (start > end) return@LaunchedEffect
+        coroutineScope {
+            for (i in start..end) {
+                val entry = streamEntries.getOrNull(i) as? ComicStreamEntry.PageImage ?: continue
+                launch(Dispatchers.IO) {
+                    runCatching { fetchImageBytes(entry.imageUrl, entry.referer, entry.userAgent) }
+                }
+            }
         }
     }
 
-    // 2. 看完之前提前加载并自动无缝续接下一话（距离当前已加载流末尾 ≤ 5 项即触发！）
+    // 2. 看完之前提前加载并自动无缝续接下一话（距离当前已加载流末尾 ≤ 8 项即触发！）
     LaunchedEffect(lastVisibleIdx, streamEntries.size, session.preloadingNext) {
         if (streamEntries.isNotEmpty() && !session.preloadingNext) {
             val remaining = streamEntries.lastIndex - lastVisibleIdx
-            if (remaining <= 5) {
+            if (remaining <= 8) {
                 onPreloadAndAppendNextChapter()
             }
         }
@@ -369,7 +435,8 @@ fun ComicReaderOverlay(
                                         referer = entry.referer,
                                         userAgent = entry.userAgent,
                                         fetchBytes = fetchImageBytes,
-                                        isComicPage = true
+                                        isComicPage = true,
+                                        pageHintLabel = "第 ${entry.pageIndexInChapter + 1}/${entry.totalPagesInChapter} 页"
                                     )
                                 }
                             }

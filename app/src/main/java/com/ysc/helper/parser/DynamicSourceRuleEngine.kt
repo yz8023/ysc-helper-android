@@ -102,9 +102,68 @@ object DynamicSourceRuleEngine {
     fun isDynamicNovelProvider(providerId: String): Boolean = providerId.startsWith(NOVEL_DYN_PREFIX)
     fun isDynamicComicProvider(providerId: String): Boolean = providerId.startsWith(COMIC_DYN_PREFIX)
 
+    private val disguisedComicKeywords = listOf(
+        "漫客栈", "爱优漫", "大魔兔", "禁嫚", "禁漫", "包子漫画", "快看漫画",
+        "哔哩哔哩漫画", "腾讯动漫", "拷贝漫画", "漫画台", "动漫之家", "韩漫", "本子"
+    )
+
+    /**
+     * 严格判定某条开源阅读规则是否为伪装成 `bookSourceType=0` 的漫画/图片源或纯 Rhino JS 空壳源：
+     * 直接阻断《妖神记》被路由到 `漫客栈🎃`（imageStyle=FULL 图源）导致 973 章全写出 `[本章内容暂缺]` 的核心隐患！
+     */
+    internal fun isComicOrUnreadableNovelRuleObj(root: JsonObject): Boolean {
+        val sourceType = (root["bookSourceType"] as? JsonPrimitive)?.content?.trim()?.toIntOrNull() ?: 0
+        if (sourceType != 0) return true
+
+        val name = root.str("bookSourceName")
+        val group = root.str("bookSourceGroup")
+        val nameAndGroup = "$name $group".lowercase(Locale.ROOT)
+        if (disguisedComicKeywords.any { nameAndGroup.contains(it.lowercase(Locale.ROOT)) }) return true
+        if (group.contains("漫画") || group.contains("图源") || group.contains("有声") || group.contains("听书")) return true
+
+        val ruleContent = root["ruleContent"] as? JsonObject
+        val imgStyle = ruleContent?.str("imageStyle").orEmpty()
+        if (imgStyle.equals("FULL", ignoreCase = true)) return true
+
+        val rawContentRule = ruleContent?.str("content").orEmpty().trim()
+        val lowContent = rawContentRule.lowercase(Locale.ROOT)
+        if (lowContent.contains("<img") || lowContent.contains("@img@") ||
+            lowContent.contains("@data-src") || lowContent.contains("$..image") ||
+            lowContent.contains("page[*]image")
+        ) {
+            return true
+        }
+        // 正文规则完全是纯 JS 动态解密且剥离后无任何静态选择器时，静态引擎无法提取文字，提前剔除避免空章
+        if (rawContentRule.isNotEmpty() && stripJsWrappersAndHeaders(rawContentRule).isBlank()) {
+            return true
+        }
+
+        val rawTocList = (root["ruleToc"] as? JsonObject)?.str("chapterList").orEmpty().trim()
+        if (rawTocList.startsWith("+@js:", ignoreCase = true) ||
+            rawTocList.startsWith("+<js>", ignoreCase = true) ||
+            (rawTocList.isNotEmpty() && stripJsWrappersAndHeaders(rawTocList).isBlank())
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 判断开源阅读 JSON 对象是否为伪装在 `bookSourceType=0` 下的漫画规则（可转交给漫画引擎复用）
+     */
+    fun isLegadoComicRuleObj(root: JsonObject): Boolean {
+        val sourceType = (root["bookSourceType"] as? JsonPrimitive)?.content?.trim()?.toIntOrNull() ?: 0
+        if (sourceType == 2) return true
+        val ruleContent = root["ruleContent"] as? JsonObject
+        if (ruleContent?.str("imageStyle").equals("FULL", ignoreCase = true)) return true
+        val group = root.str("bookSourceGroup")
+        return group.contains("漫画") || group.contains("图源")
+    }
+
     fun canExecuteNovelRule(item: NovelSourceItem): Boolean {
         if (!item.available || item.rawJsonText.isBlank()) return false
         val root = parseObj(item.rawJsonText) ?: return false
+        if (isComicOrUnreadableNovelRuleObj(root)) return false
         val searchUrl = root.str("searchUrl")
         val exploreUrl = root.str("exploreUrl")
         if (searchUrl.isBlank() && exploreUrl.isBlank()) return false
@@ -1188,13 +1247,35 @@ object DynamicSourceRuleEngine {
         val fallbackSelectors = listOf(
             "#content", "#chaptercontent", "#BookText", ".Readarea",
             ".txtnav", ".read-content", "#booktxt", ".booktxt",
-            "#nr1", ".novelcontent", ".yd_text2", "article"
+            "#nr1", "#nr_content", ".novelcontent", ".noveContent",
+            ".myContent", ".co-by", ".word_read", "#zjny",
+            "#ChapterBody", "#ccontent", ".article-content", ".con",
+            ".yd_text2", "div[style*=text-indent]", "article"
         )
         for (sel in fallbackSelectors) {
             val el = doc.selectFirst(sel)
             if (el != null && el.text().trim().length >= 30) {
                 return el.html()
             }
+        }
+
+        // Readability 文本密度兜底：自动定位全页中文字符最密集且超链接占比低的块级正文容器
+        var bestEl: Element? = null
+        var bestScore = 0
+        for (cand in doc.select("div, article, section, td")) {
+            val fullLen = cand.text().trim().length
+            if (fullLen < 75 || fullLen > 80_000) continue
+            val linkLen = cand.select("a").sumOf { it.text().length }
+            if (linkLen * 4 > fullLen) continue
+            val ownAndP = cand.ownText().length + cand.select("> p, > br").size * 35
+            val score = ownAndP + (fullLen / 4) - linkLen * 2
+            if (score > bestScore) {
+                bestScore = score
+                bestEl = cand
+            }
+        }
+        if (bestEl != null && bestScore >= 70) {
+            return bestEl.html()
         }
         return ""
     }
@@ -1449,12 +1530,15 @@ object DynamicSourceRuleEngine {
             if (single != null) return StepIndexSpec(base, singleIndex = single)
         }
 
-        // 2. `!0` / `!0:1` 排除形式（如 `.pure-g!0`）
+        // 2. `!0` / `!0:1` / `.!-1` 排除形式（如 `.pure-g!0`、`tag.p.!-1`）
         val bang = bangExcludeRegex.matchEntire(rawStep)
         if (bang != null && bang.groupValues[1].isNotEmpty()) {
-            val ex = bang.groupValues[2].split(':')
-                .mapNotNull { it.trim().toIntOrNull() }.toSet()
-            return StepIndexSpec(bang.groupValues[1], excludeIndices = ex)
+            val cleanBase = bang.groupValues[1].trimEnd('.')
+            if (cleanBase.isNotEmpty()) {
+                val ex = bang.groupValues[2].split(':')
+                    .mapNotNull { it.trim().toIntOrNull() }.toSet()
+                return StepIndexSpec(cleanBase, excludeIndices = ex)
+            }
         }
 
         // 3. `.0` / `.-1` 尾部数字下标（如 `id.catalog.0`、`class.con.0`、`tag.a.0`）
@@ -1504,12 +1588,6 @@ object DynamicSourceRuleEngine {
         val steps = cleanChain.split('@').map { it.trim() }.filter { it.isNotEmpty() }
         for (rawStep in steps) {
             if (current.isEmpty()) break
-            if (rawStep.equals("children", ignoreCase = true)) {
-                val kids = Elements()
-                current.forEach { kids.addAll(it.children()) }
-                current = kids
-                continue
-            }
             if (rawStep.startsWith("text.")) {
                 val targetText = rawStep.removePrefix("text.").trim()
                 val matched = Elements()
@@ -1524,6 +1602,14 @@ object DynamicSourceRuleEngine {
 
             val spec = parseStepIndexSpec(rawStep)
             val baseStep = spec.cleanStep.trim()
+            if (baseStep.equals("children", ignoreCase = true)) {
+                val nextKids = Elements()
+                for (el in current) {
+                    nextKids.addAll(applyStepIndexSpec(el.children(), spec))
+                }
+                current = nextKids
+                continue
+            }
             val cssQuery = when {
                 baseStep.startsWith("class.") -> {
                     val cls = baseStep.removePrefix("class.").trim()
@@ -1596,7 +1682,16 @@ object DynamicSourceRuleEngine {
     }
 
     private fun evalJsonString(node: JsonElement, path: String): String {
-        val clean = path.removePrefix("@json:").removePrefix("$.").removePrefix("$").trim()
+        val noPrefix = path.trim().replace(Regex("^@json:", RegexOption.IGNORE_CASE), "").trim()
+        if (noPrefix.startsWith("$..")) {
+            val targetKey = noPrefix.removePrefix("$..").substringBefore('.').substringBefore('[').trim()
+            if (targetKey.isNotEmpty()) {
+                val found = ArrayList<String>()
+                collectJsonKeyPrimitivesRecursive(node, targetKey, found)
+                if (found.isNotEmpty()) return found.joinToString("\n")
+            }
+        }
+        val clean = noPrefix.removePrefix("$.").removePrefix("$").trim()
         if (clean.isEmpty() || clean == "*") {
             return (node as? JsonPrimitive)?.content?.takeIf { it != "null" }.orEmpty()
         }
@@ -1610,6 +1705,25 @@ object DynamicSourceRuleEngine {
             }
         }
         return (cur as? JsonPrimitive)?.content?.takeIf { it != "null" }.orEmpty()
+    }
+
+    private fun collectJsonKeyPrimitivesRecursive(el: JsonElement, key: String, out: MutableList<String>) {
+        when (el) {
+            is JsonObject -> {
+                el[key]?.let { v ->
+                    when (v) {
+                        is JsonPrimitive -> v.content.takeIf { it != "null" && it.isNotBlank() }?.let(out::add)
+                        is JsonArray -> v.forEach { item ->
+                            (item as? JsonPrimitive)?.content?.takeIf { it != "null" && it.isNotBlank() }?.let(out::add)
+                        }
+                        else -> {}
+                    }
+                }
+                el.values.forEach { collectJsonKeyPrimitivesRecursive(it, key, out) }
+            }
+            is JsonArray -> el.forEach { collectJsonKeyPrimitivesRecursive(it, key, out) }
+            else -> {}
+        }
     }
 
     /* ==================== HTML 智能目录兜底提取器 ==================== */

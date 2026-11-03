@@ -8,6 +8,7 @@ import com.ysc.helper.model.ProbeSettings
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.network.ProbeHttpClient
+import com.ysc.helper.parser.DynamicSourceRuleEngine
 import com.ysc.helper.security.UrlSecurityValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -166,10 +167,8 @@ class ComicSourceEngine(
                 sourceTypeStr == "漫画"
             if (hasYiciyuanRules) return ComicSourceOrigin.YICIYUAN
 
-            // 开源阅读 Legado 漫画书源特征：bookSourceType == 2 或群组含漫画
-            val sourceType = (obj["bookSourceType"] as? JsonPrimitive)?.intOrNull
-            val group = obj.str("bookSourceGroup")
-            if (sourceType == 2 || group.contains("漫画") || group.contains("漫") || obj.containsKey("ruleContent")) {
+            // 开源阅读 Legado 漫画书源特征：bookSourceType == 2 或 imageStyle == FULL / 图源规则（如漫客栈🎃、大魔兔🎃）
+            if (DynamicSourceRuleEngine.isLegadoComicRuleObj(obj)) {
                 return ComicSourceOrigin.LEGADO
             }
             return null

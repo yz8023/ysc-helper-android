@@ -23,6 +23,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -278,9 +279,8 @@ class NovelEngine(
                                 val comment = obj.str("bookSourceComment")
                                 if (name.isBlank() || rawUrl.isBlank()) continue
 
-                                // 仅保留文字小说书源（bookSourceType == 0 或缺省，排除漫画=2 / 音频=1）
-                                val sourceType = (obj["bookSourceType"] as? JsonPrimitive)?.intOrNull ?: 0
-                                if (sourceType != 0) continue
+                                // 严格仅保留可读纯文字小说书源：排除漫画/图源(bookSourceType!=0 或 imageStyle=FULL 如漫客栈🎃)及纯脚本空壳源
+                                if (DynamicSourceRuleEngine.isComicOrUnreadableNovelRuleObj(obj)) continue
 
                                 // V5.1 用户策略：小说源不净化/不丢弃成人书源，而是自动归入「🔞 成人书源专组」专门展示
                                 val combinedLower = "$name $group $rawUrl $comment".lowercase(Locale.ROOT)
@@ -581,28 +581,34 @@ class NovelEngine(
 
     suspend fun loadChapters(book: NovelBookItem): List<NovelChapterItem> =
         withContext(threadPoolManager.probeIoDispatcher) {
-            // 若本地已整本缓存，优先毫秒级解析离线目录
-            parseOfflineChaptersIfExists(book.id)?.takeIf { it.isNotEmpty() }?.let { offlineChs ->
-                chapterCache[book.id] = offlineChs
-                return@withContext offlineChs
+            // 若本地已整本缓存且非空壳损坏缓存，优先毫秒级解析离线目录
+            if (!isOfflineNovelCorrupted(book.id)) {
+                parseOfflineChaptersIfExists(book.id)?.takeIf { it.isNotEmpty() }?.let { offlineChs ->
+                    chapterCache[book.id] = offlineChs
+                    return@withContext offlineChs
+                }
             }
             chapterCache[book.id]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
 
-            val loaded = when {
-                book.providerId == PROVIDER_QIMAO -> fetchQimaoChapters(book.sourceBookId)
-                book.providerId == PROVIDER_KUWO -> fetchKuwoChapters(book.sourceBookId)
-                DynamicSourceRuleEngine.isDynamicNovelProvider(book.providerId) -> {
-                    val dyn = dynamicSourcesMap[book.providerId]
-                    if (dyn != null) DynamicSourceRuleEngine.loadNovelChapters(dyn, book, httpClient)
-                    else emptyList()
-                }
-                else -> emptyList()
-            }
+            val loaded = fetchFreshOnlineChapters(book)
             if (loaded.isNotEmpty()) {
                 chapterCache[book.id] = loaded
             }
             loaded
         }
+
+    private suspend fun fetchFreshOnlineChapters(book: NovelBookItem): List<NovelChapterItem> {
+        return when {
+            book.providerId == PROVIDER_QIMAO -> fetchQimaoChapters(book.sourceBookId)
+            book.providerId == PROVIDER_KUWO -> fetchKuwoChapters(book.sourceBookId)
+            DynamicSourceRuleEngine.isDynamicNovelProvider(book.providerId) -> {
+                val dyn = dynamicSourcesMap[book.providerId]
+                if (dyn != null) DynamicSourceRuleEngine.loadNovelChapters(dyn, book, httpClient)
+                else emptyList()
+            }
+            else -> emptyList()
+        }
+    }
 
     suspend fun loadChapterContent(
         book: NovelBookItem,
@@ -633,7 +639,87 @@ class NovelEngine(
         }
     }
 
-    /* ==================== Part C：多线程并发「下载整本 (.txt)」离线缓存与导出引擎 ==================== */
+    /* ==================== Part C：多线程并发「下载整本 (.txt)」离线缓存与导出引擎（V5.2 防空章增强版） ==================== */
+
+    private val missingChapterPlaceholder = "　　[本章内容暂缺，请在线刷新重试]"
+
+    private suspend fun fetchChapterWithBackoff(
+        book: NovelBookItem,
+        chapter: NovelChapterItem,
+        maxAttempts: Int = 3
+    ): String {
+        for (attempt in 0 until maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            if (attempt > 0) {
+                delay(if (attempt == 1) 280L else 720L)
+            }
+            val text = runCatching { fetchOnlineChapterText(book, chapter) }.getOrDefault("").trim()
+            if (text.length >= 16 && !text.contains("[本章内容暂缺")) {
+                return text
+            }
+        }
+        return ""
+    }
+
+    /**
+     * 当用户点选的源为历史遗留伪装漫画源（如 `漫客栈🎃`）或防爬空正文源时，
+     * 自动在七猫精品、酷喔书城及低延迟文字书源中检索同名真文字书籍并验证首章可读性。
+     */
+    private suspend fun findWorkingFallbackNovelBook(
+        originalBook: NovelBookItem
+    ): Triple<NovelBookItem, List<NovelChapterItem>, String>? {
+        val cleanTargetTitle = originalBook.title
+            .replace(Regex("[《》【】()（）\\s]"), "")
+            .trim()
+        if (cleanTargetTitle.isEmpty()) return null
+
+        val candidateProviders = buildList {
+            if (originalBook.providerId != PROVIDER_QIMAO) add(PROVIDER_QIMAO)
+            if (originalBook.providerId != PROVIDER_KUWO) add(PROVIDER_KUWO)
+            dynamicSourcesMap.entries
+                .asSequence()
+                .filter { it.key != originalBook.providerId && !it.value.isAdultGroup }
+                .sortedBy { it.value.latencyMs }
+                .take(10)
+                .forEach { add(it.key) }
+        }
+
+        val candidates = searchNovels(
+            keyword = originalBook.title.trim(),
+            providerFilter = PROVIDER_CUSTOM_MULTI,
+            selectedProviderIds = candidateProviders.toSet()
+        )
+        if (candidates.isEmpty()) return null
+
+        val origAuthor = originalBook.author.trim()
+        val ranked = candidates.sortedByDescending { cand ->
+            val candTitle = cand.title.replace(Regex("[《》【】()（）\\s]"), "").trim()
+            var score = 0
+            if (candTitle.equals(cleanTargetTitle, ignoreCase = true)) score += 100
+            else if (candTitle.contains(cleanTargetTitle, ignoreCase = true) || cleanTargetTitle.contains(candTitle, ignoreCase = true)) score += 50
+            if (origAuthor.isNotBlank() && cand.author.isNotBlank() &&
+                (origAuthor.contains(cand.author) || cand.author.contains(origAuthor))
+            ) {
+                score += 40
+            }
+            if (cand.providerId == PROVIDER_QIMAO || cand.providerId == PROVIDER_KUWO) score += 20
+            score
+        }.filter { cand ->
+            val candTitle = cand.title.replace(Regex("[《》【】()（）\\s]"), "").trim()
+            candTitle.contains(cleanTargetTitle, ignoreCase = true) || cleanTargetTitle.contains(candTitle, ignoreCase = true)
+        }
+
+        for (cand in ranked.take(5)) {
+            currentCoroutineContext().ensureActive()
+            val chs = runCatching { fetchFreshOnlineChapters(cand) }.getOrDefault(emptyList())
+            if (chs.isEmpty()) continue
+            val sampleBody = fetchChapterWithBackoff(cand, chs.first(), maxAttempts = 2)
+            if (sampleBody.length >= 40) {
+                return Triple(cand, chs, sampleBody)
+            }
+        }
+        return null
+    }
 
     suspend fun downloadFullNovelTxt(
         book: NovelBookItem,
@@ -647,57 +733,133 @@ class NovelEngine(
                 bookTitle = book.title,
                 completedChapters = 0,
                 totalChapters = 0,
-                statusText = "正在获取《${book.title}》全本目录..."
+                statusText = "正在获取《${book.title}》全本目录并校验正文可读性..."
             )
         )
-        val chapters = loadChapters(book)
-        if (chapters.isEmpty()) {
-            throw IllegalStateException("未获取到《${book.title}》章节目录，请稍后重试")
+
+        var effectiveBook = book
+        var chapters = runCatching { fetchFreshOnlineChapters(book) }.getOrDefault(emptyList())
+        val preloadedBodies = ConcurrentHashMap<Int, String>()
+
+        // 1. 首章正文探针：提前拦截漫画源（如漫客栈🎃）或正文防爬失效源，绝不盲目写出全本 `[本章内容暂缺]`！
+        var probeOk = false
+        if (chapters.isNotEmpty()) {
+            val probeIndices = listOf(0, (chapters.size - 1).coerceAtMost(1)).distinct()
+            for (pIdx in probeIndices) {
+                val sample = fetchChapterWithBackoff(effectiveBook, chapters[pIdx], maxAttempts = 2)
+                if (sample.length >= 25) {
+                    preloadedBodies[pIdx] = sample
+                    probeOk = true
+                    break
+                }
+            }
+        }
+
+        if (!probeOk) {
+            onProgress(
+                NovelDownloadProgress(
+                    running = true,
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    completedChapters = 0,
+                    totalChapters = chapters.size,
+                    statusText = "源「${book.providerName}」未返回有效小说文字，正在自动跨源检索同名真文字书源..."
+                )
+            )
+            val fallbackHit = findWorkingFallbackNovelBook(book)
+            if (fallbackHit != null) {
+                val oldBrokenId = book.id
+                effectiveBook = fallbackHit.first
+                chapters = fallbackHit.second
+                preloadedBodies.clear()
+                preloadedBodies[0] = fallbackHit.third
+                // 若此前保存过该空壳书籍（如旧版漫客栈《妖神记》），顺手清理损坏旧记录
+                if (oldBrokenId != effectiveBook.id && isOfflineNovelCorrupted(oldBrokenId)) {
+                    deleteOfflineNovel(oldBrokenId)
+                }
+            } else {
+                throw IllegalStateException(
+                    "源「${book.providerName}」未返回有效小说正文（可能为漫画图源或站点反爬拦截），且暂未找到《${book.title}》可用备用文字源"
+                )
+            }
         }
 
         val total = chapters.size
         val completed = AtomicInteger(0)
-        val sem = Semaphore(concurrency.coerceIn(4, 16))
+        // 内置 JSON 接口支持 8~10 高并发；第三方 HTML 站点自动降为 4 并发防止触发 Nginx/WAF 429 封禁导致后半本空章！
+        val isBuiltInApi = effectiveBook.providerId == PROVIDER_QIMAO || effectiveBook.providerId == PROVIDER_KUWO
+        val safeConcurrency = if (isBuiltInApi) {
+            concurrency.coerceIn(4, 10)
+        } else {
+            concurrency.coerceAtMost(4).coerceAtLeast(2)
+        }
+        val sem = Semaphore(safeConcurrency)
         val lastReport = AtomicLong(0L)
 
-        val chapterTexts: List<String> = coroutineScope {
-            chapters.map { ch ->
+        val chapterTexts = MutableList(total) { "" }
+        coroutineScope {
+            chapters.mapIndexed { idx, ch ->
                 async(threadPoolManager.probeIoDispatcher) {
                     currentCoroutineContext().ensureActive()
-                    sem.withPermit {
-                        var body = runCatching { fetchOnlineChapterText(book, ch) }.getOrDefault("")
-                        if (body.isBlank()) {
-                            // 单章瞬时网络抖动自动重试 1 次
-                            body = runCatching { fetchOnlineChapterText(book, ch) }.getOrDefault("")
-                        }
-                        val done = completed.incrementAndGet()
-                        val now = System.currentTimeMillis()
-                        if (done == 1 || done == total || now - lastReport.get() >= 100L) {
-                            lastReport.set(now)
-                            onProgress(
-                                NovelDownloadProgress(
-                                    running = true,
-                                    bookId = book.id,
-                                    bookTitle = book.title,
-                                    completedChapters = done,
-                                    totalChapters = total,
-                                    statusText = "多线程并发下载中 ($done/$total)：${ch.title}"
-                                )
+                    val body = preloadedBodies[idx] ?: sem.withPermit {
+                        fetchChapterWithBackoff(effectiveBook, ch, maxAttempts = 3)
+                    }
+                    chapterTexts[idx] = body
+                    val done = completed.incrementAndGet()
+                    val now = System.currentTimeMillis()
+                    if (done == 1 || done == total || now - lastReport.get() >= 100L) {
+                        lastReport.set(now)
+                        onProgress(
+                            NovelDownloadProgress(
+                                running = true,
+                                bookId = effectiveBook.id,
+                                bookTitle = effectiveBook.title,
+                                completedChapters = done,
+                                totalChapters = total,
+                                statusText = "正在下载《${effectiveBook.title}》(${effectiveBook.providerName}) $done/$total：${ch.title}"
                             )
-                        }
-                        body.ifBlank { "　　[本章内容暂缺，请在线刷新重试]" }
+                        )
                     }
                 }
             }.awaitAll()
         }
 
-        val sb = StringBuilder(total * 2200)
-        sb.appendLine("《${book.title}》")
-        if (book.author.isNotBlank()) sb.appendLine("作者：${book.author}")
-        sb.appendLine("来源：${book.providerName}（影视仓接口助手 V5.0 全本离线导出）")
-        sb.appendLine("总章节数：共 $total 章")
-        if (book.intro.isNotBlank()) {
-            sb.appendLine("简介：${book.intro.replace("\n", " ")}")
+        // 2. 二次低速补漏：若有少量章节因瞬时限流为空，以双并发慢速补抓一轮
+        val missedIndices = chapterTexts.indices.filter { chapterTexts[it].isBlank() }
+        if (missedIndices.isNotEmpty() && missedIndices.size <= (total / 2).coerceAtLeast(3)) {
+            val retrySem = Semaphore(2)
+            coroutineScope {
+                missedIndices.map { mIdx ->
+                    async(threadPoolManager.probeIoDispatcher) {
+                        currentCoroutineContext().ensureActive()
+                        retrySem.withPermit {
+                            delay(320L)
+                            val rescued = fetchChapterWithBackoff(effectiveBook, chapters[mIdx], maxAttempts = 2)
+                            if (rescued.isNotBlank()) {
+                                chapterTexts[mIdx] = rescued
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        // 3. 严格质量门禁：有效章节低于 45% 时拒绝落盘污染离线书架
+        val validChapterCount = chapterTexts.count { it.isNotBlank() }
+        if (validChapterCount == 0 || (total >= 4 && validChapterCount * 100 / total < 45)) {
+            throw IllegalStateException(
+                "《${effectiveBook.title}》有效正文仅 $validChapterCount/$total 章（站点中途反爬限流），已拦截保存损坏文件，请切换其他书源重试"
+            )
+        }
+
+        val validBodyChars = chapterTexts.sumOf { it.length.toLong() }
+        val sb = StringBuilder((validBodyChars + total * 80L).coerceIn(4096L, 48_000_000L).toInt())
+        sb.appendLine("《${effectiveBook.title}》")
+        if (effectiveBook.author.isNotBlank()) sb.appendLine("作者：${effectiveBook.author}")
+        sb.appendLine("来源：${effectiveBook.providerName}（影视仓接口助手 V5.2 全本离线导出）")
+        sb.appendLine("总章节数：共 $total 章（有效正文 $validChapterCount 章）")
+        if (effectiveBook.intro.isNotBlank()) {
+            sb.appendLine("简介：${effectiveBook.intro.replace("\n", " ")}")
         }
         sb.appendLine()
 
@@ -705,18 +867,19 @@ class NovelEngine(
             val ch = chapters[i]
             sb.appendLine("$CHAPTER_DELIMITER_PREFIX${ch.index}$CHAPTER_DELIMITER_MID${ch.title}$CHAPTER_DELIMITER_SUFFIX")
             sb.appendLine()
-            sb.appendLine(chapterTexts[i])
+            val bodyText = chapterTexts[i].ifBlank { missingChapterPlaceholder }
+            sb.appendLine(formatParagraphIndentsForExport(bodyText))
             sb.appendLine()
         }
 
         val fullText = sb.toString()
-        val safeFileName = buildSafeNovelFileName(book.id)
+        val safeFileName = buildSafeNovelFileName(effectiveBook.id)
 
         val record = OfflineNovelRecord(
-            book = book,
+            book = effectiveBook,
             fileName = safeFileName,
             chapterCount = total,
-            totalChars = fullText.length.toLong(),
+            totalChars = validBodyChars.coerceAtLeast(1L),
             savedAtMs = System.currentTimeMillis()
         )
 
@@ -730,21 +893,45 @@ class NovelEngine(
                 tmpFile.delete()
             }
 
-            val existing = loadOfflineIndexLocked().filterNot { it.book.id == book.id }
+            chapterCache[effectiveBook.id] = chapters
+            val existing = loadOfflineIndexLocked().filterNot { it.book.id == effectiveBook.id }
             saveOfflineIndexLocked(listOf(record) + existing)
         }
 
         onProgress(
             NovelDownloadProgress(
                 running = false,
-                bookId = book.id,
-                bookTitle = book.title,
+                bookId = effectiveBook.id,
+                bookTitle = effectiveBook.title,
                 completedChapters = total,
                 totalChapters = total,
-                statusText = "《${book.title}》全本 $total 章下载完成（共 ${fullText.length / 10000} 万字）"
+                statusText = "《${effectiveBook.title}》全本下载完成（有效 $validChapterCount/$total 章 · 约 ${(validBodyChars / 10000L).coerceAtLeast(1L)} 万字）"
             )
         )
         record
+    }
+
+    private fun formatParagraphIndentsForExport(body: String): String {
+        if (body == missingChapterPlaceholder) return body
+        return body.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n") { line ->
+                val clean = line.trimStart('\u3000', ' ', '\t')
+                "\u3000\u3000$clean"
+            }
+    }
+
+    /**
+     * 检测本地离线缓存是否为早期版本遗留的空壳损坏文件（例如 ≥30% 章节为 `[本章内容暂缺`）
+     */
+    fun isOfflineNovelCorrupted(bookId: String): Boolean {
+        val bytes = readOfflineFullTxtBytes(bookId) ?: return false
+        val text = String(bytes, StandardCharsets.UTF_8)
+        val totalChapters = Regex("""========== 【CHAPTER_\d+】""").findAll(text).count()
+        if (totalChapters <= 0) return false
+        val missingCount = Regex("""\[本章内容暂缺""").findAll(text).count()
+        return missingCount * 100 / totalChapters >= 30
     }
 
     fun getOfflineNovels(): List<OfflineNovelRecord> = synchronized(offlineLock) {
@@ -836,7 +1023,7 @@ class NovelEngine(
         } else {
             text.substring(contentStart + 1)
         }
-        return rawSlice.trim().takeIf { it.isNotEmpty() }
+        return rawSlice.trim().takeIf { it.isNotEmpty() && !it.contains("[本章内容暂缺") }
     }
 
     private fun buildSafeNovelFileName(bookId: String): String {

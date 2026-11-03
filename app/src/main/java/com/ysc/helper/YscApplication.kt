@@ -86,7 +86,8 @@ class YscApplication : Application() {
         )
         comicReaderEngine = ComicReaderEngine(
             threadPoolManager = threadPoolManager,
-            httpClient = probeHttpClient
+            httpClient = probeHttpClient,
+            diskCacheDir = File(cacheDir, "comic_img_disk_cache")
         )
         novelEngine = NovelEngine(
             threadPoolManager = threadPoolManager,
