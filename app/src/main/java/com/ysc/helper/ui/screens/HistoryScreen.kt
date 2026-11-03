@@ -23,9 +23,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -94,7 +98,10 @@ fun HistoryScreen(
     onCopyText: (String) -> Unit,
     onRestore: (ScanHistoryEntity) -> Unit,
     onDelete: (Long) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onExportScanBackup: () -> Unit = {},
+    onImportScanBackupMerge: () -> Unit = {},
+    onImportScanBackupReplace: () -> Unit = {}
 ) {
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
     var selectedTypeFilter by rememberSaveable { mutableStateOf("ALL") }
@@ -105,25 +112,85 @@ fun HistoryScreen(
         else historyItems.filter { it.recordType == selectedTypeFilter }
     }
 
-    if (historyItems.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "暂无历史归档记录\n完成「影视 / 直播 / 漫画 / 小说 / 音乐 / 听书 / 弹幕」任一分类抓取后，系统将自动以 Room + GZIP 压缩保存完整结果（最多保留 80 份快照）",
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-                lineHeight = 20.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f)
-            )
-        }
-        return
-    }
-
     Column(modifier = Modifier.fillMaxSize()) {
+        // V5.3 全量扫描数据备份与还原控制台（即使新装机 0 历史记录亦可直接一键导入还原！）
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = "💾 扫描数据全量备份与还原（含全 7 类源快照 + 自定义源 + 收藏进度）",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = PrimaryBlue
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "换机或重装前导出单个 .json 备份包，导入后即刻自动挂载至「源中心 / 视听馆 / 书漫阁」无需重扫",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Button(
+                        onClick = onExportScanBackup,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("备份导出", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = onImportScanBackupMerge,
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusOkGreen),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("合并还原", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+                    OutlinedButton(
+                        onClick = onImportScanBackupReplace,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("覆盖还原", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        if (historyItems.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "暂无本机历史归档记录\n• 若已有备份包，可点击上方「合并还原 / 覆盖还原」秒级恢复全部扫描源\n• 或在「源中心」完成任一分类抓取后自动归档（最多保留 80 份快照）",
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 20.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f)
+                )
+            }
+            return@Column
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -235,4 +235,47 @@ class UnifiedFavoritesStore(
     fun exportBackupJson(): String = synchronized(lock) {
         prettyJson.encodeToString(payload)
     }
+
+    fun exportRawPayload(): PersistedGlobalFavorites = synchronized(lock) {
+        payload
+    }
+
+    /**
+     * 从扫描备份包恢复或智能合并全局收藏与精确阅读进度
+     */
+    fun restoreFromBackupPayload(incoming: PersistedGlobalFavorites, mergeMode: Boolean): Int = synchronized(lock) {
+        if (!mergeMode) {
+            payload = incoming.copy(
+                version = 6,
+                items = incoming.items.distinctBy { it.id }.take(MAX_GLOBAL_FAVORITES)
+            )
+            flushLocked()
+            return@synchronized payload.items.size
+        }
+
+        val mergedItemsMap = LinkedHashMap<String, GlobalFavoriteItem>()
+        for (item in (incoming.items + payload.items).sortedByDescending { it.addedAtMs }) {
+            if (!mergedItemsMap.containsKey(item.id)) {
+                mergedItemsMap[item.id] = item
+            }
+        }
+        val mergedProg = HashMap(payload.progressMap)
+        incoming.progressMap.forEach { (k, v) ->
+            val cur = mergedProg[k]
+            if (cur == null || v.index > cur.index) mergedProg[k] = v
+        }
+        val mergedExact = HashMap(payload.novelExactProgressMap)
+        incoming.novelExactProgressMap.forEach { (k, v) ->
+            val cur = mergedExact[k]
+            if (cur == null || v.updatedAtMs >= cur.updatedAtMs) mergedExact[k] = v
+        }
+        payload = PersistedGlobalFavorites(
+            version = 6,
+            items = mergedItemsMap.values.take(MAX_GLOBAL_FAVORITES),
+            progressMap = mergedProg,
+            novelExactProgressMap = mergedExact
+        )
+        flushLocked()
+        payload.items.size
+    }
 }

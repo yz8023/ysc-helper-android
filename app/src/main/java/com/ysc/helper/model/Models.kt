@@ -444,6 +444,7 @@ data class ThreadPoolTelemetry(
     val singleFlightCacheHits: Int = 0
 )
 
+@Serializable
 data class ProbeSettings(
     val maxConcurrency: Int = 24,
     val speedSamples: Int = 1,

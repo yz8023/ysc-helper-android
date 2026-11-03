@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.ysc.helper.data.local.ScanHistoryDao
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.engine.MultiThreadProbeEngine
+import com.ysc.helper.favorites.UnifiedFavoritesStore
 import com.ysc.helper.model.AudioSourceKind
 import com.ysc.helper.model.AudioSourceSnapshot
 import com.ysc.helper.model.ComicScanSnapshot
@@ -29,7 +30,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Base64
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -40,7 +43,48 @@ class RepoScanRepository(
     private val historyDao: ScanHistoryDao
 ) {
     companion object {
+        const val BACKUP_SCHEMA_ID = "ysc_helper_scan_backup"
         private const val MAX_HISTORY_KEEP = 80
+        private val backupCodecJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        internal fun encodeBackupBundle(bundle: ScanDataBackupBundle): ByteArray {
+            return backupCodecJson.encodeToString(ScanDataBackupBundle.serializer(), bundle).toByteArray(Charsets.UTF_8)
+        }
+
+        internal fun parseAndValidateBackupBytes(
+            rawBytes: ByteArray
+        ): Pair<ScanDataBackupBundle, List<Pair<BackedUpHistoryEntry, ByteArray>>> {
+            require(rawBytes.isNotEmpty()) { "备份文件为空" }
+            val jsonString = if (rawBytes.size >= 2 && rawBytes[0] == 0x1f.toByte() && rawBytes[1] == 0x8b.toByte()) {
+                GZIPInputStream(ByteArrayInputStream(rawBytes)).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
+                String(rawBytes, Charsets.UTF_8)
+            }
+            val bundle = runCatching {
+                backupCodecJson.decodeFromString(ScanDataBackupBundle.serializer(), jsonString)
+            }.getOrElse {
+                throw IllegalArgumentException("无法解析备份文件，请确认选择的是影视仓接口助手导出的扫描备份 .json 文件")
+            }
+            require(bundle.schema == BACKUP_SCHEMA_ID) {
+                "备份文件标识不匹配（schema=${bundle.schema}）"
+            }
+            val decodedSnapshots = ArrayList<Pair<BackedUpHistoryEntry, ByteArray>>(bundle.historyEntries.size)
+            for (entry in bundle.historyEntries) {
+                val safeName = File(entry.snapshotFileName).name
+                if (safeName.isBlank() || !safeName.endsWith(".json.gz")) continue
+                val gzBytes = runCatching { Base64.getDecoder().decode(entry.snapshotGzipBase64) }.getOrNull() ?: continue
+                val validGzip = runCatching {
+                    GZIPInputStream(ByteArrayInputStream(gzBytes)).use { it.read() >= 0 }
+                }.getOrDefault(false)
+                if (validGzip) {
+                    decodedSnapshots.add(entry.copy(snapshotFileName = safeName) to gzBytes)
+                }
+            }
+            return bundle to decodedSnapshots
+        }
         private val KEY_CONCURRENCY = intPreferencesKey("max_concurrency")
         private val KEY_SAMPLES = intPreferencesKey("speed_samples")
         private val KEY_HTTPS_ONLY = booleanPreferencesKey("https_only")
@@ -56,6 +100,48 @@ class RepoScanRepository(
         val roots: List<RepoNode>,
         val exportedConfig: ExportedUrlsConfig,
         val statistics: ScanStatistics
+    )
+
+    @Serializable
+    data class BackedUpHistoryEntry(
+        val recordType: String,
+        val timestamp: Long,
+        val durationMs: Long,
+        val topLevelTotal: Int,
+        val totalNodesScanned: Int,
+        val availableTotal: Int,
+        val availableSingles: Int = 0,
+        val availableMultis: Int = 0,
+        val exportableUniqueCount: Int = 0,
+        val avgLatencyMs: Long? = null,
+        val listsOk: Int = 0,
+        val listsTotal: Int = 0,
+        val cctvAvailable: Int = 0,
+        val cancelled: Boolean = false,
+        val snapshotFileName: String,
+        val snapshotGzipBase64: String
+    )
+
+    @Serializable
+    data class ScanDataBackupBundle(
+        val schema: String = BACKUP_SCHEMA_ID,
+        val version: Int = 1,
+        val exportedAtMs: Long = System.currentTimeMillis(),
+        val appVersion: String = "5.3.0-native",
+        val settings: ProbeSettings = ProbeSettings(),
+        val customSeeds: List<SeedLine> = emptyList(),
+        val batchInputText: String = "",
+        val discoveredLiveUrls: List<String> = emptyList(),
+        val historyEntries: List<BackedUpHistoryEntry> = emptyList(),
+        val favoritesPayload: UnifiedFavoritesStore.PersistedGlobalFavorites? = null
+    )
+
+    data class BackupRestoreSummary(
+        val restoredSnapshots: Int,
+        val totalHistoryAfterRestore: Int,
+        val customSeedCount: Int,
+        val favoritesCount: Int,
+        val categoryCounts: Map<String, Int>
     )
 
     private val snapshotJson = Json {
@@ -479,6 +565,161 @@ class RepoScanRepository(
 
     fun formatExportConfigJson(config: ExportedUrlsConfig): String {
         return prettyExportJson.encodeToString(config)
+    }
+
+    /**
+     * 导出全量扫描数据备份包（含全部 7 类 Room+GZIP 扫描快照、自定义仓库种子、批量输入文本、并发配置及全局收藏进度）
+     */
+    suspend fun exportScanBackupBytes(
+        favoritesStore: UnifiedFavoritesStore? = null
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val allEntities = historyDao.getAllSnapshotEntities()
+        val entries = ArrayList<BackedUpHistoryEntry>(allEntities.size)
+        for (entity in allEntities) {
+            val safeName = File(entity.snapshotFileName).name
+            val snapFile = File(snapshotsDir, safeName)
+            if (!snapFile.exists() || snapFile.length() <= 0L) continue
+            val gzBytes = runCatching { snapFile.readBytes() }.getOrNull() ?: continue
+            entries.add(
+                BackedUpHistoryEntry(
+                    recordType = entity.recordType,
+                    timestamp = entity.timestamp,
+                    durationMs = entity.durationMs,
+                    topLevelTotal = entity.topLevelTotal,
+                    totalNodesScanned = entity.totalNodesScanned,
+                    availableTotal = entity.availableTotal,
+                    availableSingles = entity.availableSingles,
+                    availableMultis = entity.availableMultis,
+                    exportableUniqueCount = entity.exportableUniqueCount,
+                    avgLatencyMs = entity.avgLatencyMs,
+                    listsOk = entity.listsOk,
+                    listsTotal = entity.listsTotal,
+                    cctvAvailable = entity.cctvAvailable,
+                    cancelled = entity.cancelled,
+                    snapshotFileName = safeName,
+                    snapshotGzipBase64 = Base64.getEncoder().encodeToString(gzBytes)
+                )
+            )
+        }
+
+        val bundle = ScanDataBackupBundle(
+            schema = BACKUP_SCHEMA_ID,
+            version = 1,
+            exportedAtMs = System.currentTimeMillis(),
+            appVersion = "5.3.0-native",
+            settings = settingsFlow.first(),
+            customSeeds = customSeedsFlow.first(),
+            batchInputText = batchInputTextFlow.first(),
+            discoveredLiveUrls = discoveredLiveUrlsFlow.first(),
+            historyEntries = entries,
+            favoritesPayload = favoritesStore?.exportRawPayload()
+        )
+        snapshotJson.encodeToString(ScanDataBackupBundle.serializer(), bundle).toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * 从本地备份文件还原全量扫描数据（同时兼容纯 JSON 与 GZIP 压缩包，支持「智能合并」与「完整覆盖」两种模式）
+     */
+    suspend fun importScanBackupBytes(
+        rawBytes: ByteArray,
+        favoritesStore: UnifiedFavoritesStore? = null,
+        mergeMode: Boolean = true
+    ): BackupRestoreSummary = withContext(Dispatchers.IO) {
+        val (bundle, decodedSnapshots) = parseAndValidateBackupBytes(rawBytes)
+
+        if (!mergeMode) {
+            clearAllHistory()
+        }
+
+        val existingEntities = historyDao.getAllSnapshotEntities()
+        val existingSignatures = existingEntities.mapTo(HashSet()) {
+            "${it.recordType}|${it.timestamp}|${it.snapshotFileName}"
+        }
+
+        var newlyInserted = 0
+        val categoryCounter = LinkedHashMap<String, Int>()
+        for ((entry, gzBytes) in decodedSnapshots.sortedBy { it.first.timestamp }) {
+            val sig = "${entry.recordType}|${entry.timestamp}|${entry.snapshotFileName}"
+            categoryCounter[entry.recordType] = (categoryCounter[entry.recordType] ?: 0) + 1
+            if (mergeMode && sig in existingSignatures) {
+                // 若仅缺失磁盘快照文件则补写文件
+                val f = File(snapshotsDir, entry.snapshotFileName)
+                if (!f.exists()) runCatching { f.writeBytes(gzBytes) }
+                continue
+            }
+            var finalFileName = entry.snapshotFileName
+            var targetFile = File(snapshotsDir, finalFileName)
+            if (mergeMode && targetFile.exists()) {
+                finalFileName = "${entry.snapshotFileName.removeSuffix(".json.gz")}_restored_${entry.timestamp % 10000}.json.gz"
+                targetFile = File(snapshotsDir, finalFileName)
+            }
+            targetFile.writeBytes(gzBytes)
+            historyDao.insert(
+                ScanHistoryEntity(
+                    recordType = entry.recordType,
+                    timestamp = entry.timestamp,
+                    durationMs = entry.durationMs,
+                    topLevelTotal = entry.topLevelTotal,
+                    totalNodesScanned = entry.totalNodesScanned,
+                    availableTotal = entry.availableTotal,
+                    availableSingles = entry.availableSingles,
+                    availableMultis = entry.availableMultis,
+                    exportableUniqueCount = entry.exportableUniqueCount,
+                    avgLatencyMs = entry.avgLatencyMs,
+                    listsOk = entry.listsOk,
+                    listsTotal = entry.listsTotal,
+                    cctvAvailable = entry.cctvAvailable,
+                    cancelled = entry.cancelled,
+                    snapshotFileName = finalFileName
+                )
+            )
+            existingSignatures.add(sig)
+            newlyInserted++
+        }
+        pruneOverflowRecords()
+
+        // 恢复自定义种子、批量输入、发现的直播源与并发参数
+        updateSettings(bundle.settings)
+        val mergedSeeds = if (mergeMode) {
+            (bundle.customSeeds + customSeedsFlow.first())
+                .distinctBy { it.url.trim().lowercase() }
+        } else {
+            bundle.customSeeds.distinctBy { it.url.trim().lowercase() }
+        }
+        val mergedLives = if (mergeMode) {
+            (bundle.discoveredLiveUrls + discoveredLiveUrlsFlow.first()).distinct().take(30)
+        } else {
+            bundle.discoveredLiveUrls.distinct().take(30)
+        }
+        val currentBatch = batchInputTextFlow.first()
+        val nextBatch = when {
+            !mergeMode -> bundle.batchInputText
+            currentBatch.isBlank() -> bundle.batchInputText
+            bundle.batchInputText.isBlank() -> currentBatch
+            currentBatch == bundle.batchInputText -> currentBatch
+            else -> "$currentBatch\n${bundle.batchInputText}".lines().distinct().joinToString("\n")
+        }
+
+        appContext.dataStore.edit { prefs ->
+            prefs[KEY_CUSTOM_SEEDS] = snapshotJson.encodeToString(mergedSeeds)
+            prefs[KEY_DISCOVERED_LIVES] = snapshotJson.encodeToString(mergedLives)
+            prefs[KEY_BATCH_INPUT] = nextBatch
+        }
+
+        val favCount = if (favoritesStore != null && bundle.favoritesPayload != null) {
+            favoritesStore.restoreFromBackupPayload(bundle.favoritesPayload, mergeMode = mergeMode)
+        } else {
+            favoritesStore?.getAllFavorites()?.size ?: 0
+        }
+
+        val finalTotal = historyDao.getAllSnapshotEntities().size
+        BackupRestoreSummary(
+            restoredSnapshots = if (mergeMode) newlyInserted else decodedSnapshots.size,
+            totalHistoryAfterRestore = finalTotal,
+            customSeedCount = mergedSeeds.size,
+            favoritesCount = favCount,
+            categoryCounts = categoryCounter
+        )
     }
 
     private suspend fun pruneOverflowRecords() {

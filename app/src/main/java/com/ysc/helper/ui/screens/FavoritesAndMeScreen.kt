@@ -120,12 +120,15 @@ fun FavoritesAndMeScreen(
     onPlayOfflineMusic: (OfflineMusicRecord, List<OfflineMusicRecord>) -> Unit,
     onExportOfflineMusic: (OfflineMusicRecord) -> Unit,
     onDeleteOfflineMusic: (OfflineMusicRecord) -> Unit,
-    // 扫描历史（全 7 类完整快照）
+    // 扫描历史（全 7 类完整快照）与备份还原
     historyItems: List<ScanHistoryEntity>,
     loadSnapshotItems: suspend (ScanHistoryEntity) -> List<Triple<String, String, Boolean>>,
     onRestoreHistory: (ScanHistoryEntity) -> Unit,
     onDeleteHistory: (Long) -> Unit,
     onClearAllHistory: () -> Unit,
+    onExportScanBackup: () -> Unit = {},
+    onImportScanBackupMerge: () -> Unit = {},
+    onImportScanBackupReplace: () -> Unit = {},
     // 并发设置、网关与运行日志
     settings: ProbeSettings,
     telemetry: ThreadPoolTelemetry,
@@ -208,7 +211,10 @@ fun FavoritesAndMeScreen(
                     onCopyText = onCopyUrl,
                     onRestore = onRestoreHistory,
                     onDelete = onDeleteHistory,
-                    onClearAll = onClearAllHistory
+                    onClearAll = onClearAllHistory,
+                    onExportScanBackup = onExportScanBackup,
+                    onImportScanBackupMerge = onImportScanBackupMerge,
+                    onImportScanBackupReplace = onImportScanBackupReplace
                 )
 
                 MeSubTab.SETTINGS_LOGS -> SettingsGatewayAndLogsPanel(

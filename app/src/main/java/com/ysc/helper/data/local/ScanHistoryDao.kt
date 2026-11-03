@@ -12,6 +12,9 @@ interface ScanHistoryDao {
     @Query("SELECT * FROM scan_history ORDER BY timestamp DESC")
     fun observeAll(): Flow<List<ScanHistoryEntity>>
 
+    @Query("SELECT * FROM scan_history ORDER BY timestamp DESC")
+    suspend fun getAllSnapshotEntities(): List<ScanHistoryEntity>
+
     @Query("SELECT * FROM scan_history WHERE recordType = :type ORDER BY timestamp DESC LIMIT 1")
     suspend fun getLatestByType(type: String): ScanHistoryEntity?
 

@@ -127,6 +127,18 @@ class MainActivity : ComponentActivity() {
                     if (targetUri != null) mainViewModel.writeGlobalFavoritesBackupToUri(targetUri)
                 }
 
+                val saveScanBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writeScanDataBackupToUri(targetUri)
+                }
+
+                val openScanBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { sourceUri ->
+                    if (sourceUri != null) mainViewModel.importScanDataBackupFromUri(sourceUri)
+                }
+
                 MainScreen(
                     viewModel = mainViewModel,
                     onRequestCreateDocument = {
@@ -176,6 +188,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestCreateFavoritesBackupDocument = {
                         saveFavoritesBackupLauncher.launch("ysc_global_favorites_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateScanBackupDocument = {
+                        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.CHINA)
+                            .format(java.util.Date())
+                        saveScanBackupLauncher.launch("YscHelper_ScanBackup_$stamp.json")
+                    },
+                    onRequestOpenScanBackupFile = { mergeMode ->
+                        mainViewModel.prepareScanRestoreMode(mergeMode)
+                        openScanBackupLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
                     },
                     onCopyToClipboard = { label, text ->
                         copyTextToClipboard(label, text)

@@ -630,65 +630,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeAudiobookSourceJob: Job? = null
     private var telemetryJob: Job? = null
 
+    @Volatile
+    private var pendingScanRestoreMergeMode: Boolean = true
+
     init {
-        appendLog("系统", "影视仓接口助手 V5.1 全能媒体工作站已启动")
+        appendLog("系统", "影视仓接口助手 V5.3.0 全能媒体工作站已启动")
         viewModelScope.launch {
-            _batchInputText.value = repository.batchInputTextFlow.first()
-
-            val restoredVod = repository.loadLatestSnapshot()
-            if (restoredVod != null) {
-                val (_, snap) = restoredVod
-                _roots.value = RepoTreeSorter.orderTree(snap.roots)
-                _exportedConfig.value = snap.exportedConfig
-                _statistics.value = snap.statistics
-                appendLog("影视源", "自动恢复上次影视源快照（可用 ${snap.statistics.exportableUniqueCount} 仓）")
-            }
-
-            val restoredLive = repository.loadLatestLiveSnapshot()
-            if (restoredLive != null) {
-                val (_, liveSnap) = restoredLive
-                _liveSnapshot.value = liveSnap
-                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
-                appendLog("直播源", "自动恢复上次直播源快照（可用 ${liveSnap.availableCount} 台）")
-            }
-
-            val restoredComic = repository.loadLatestComicSnapshot()
-            if (restoredComic != null) {
-                _comicSnapshot.value = restoredComic
-                comicReaderEngine.registerScannedSources(restoredComic.items)
-                _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
-                _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
-                appendLog("漫画源", "自动恢复上次漫画源快照并挂载至书漫阁（可用 ${restoredComic.availableCount} 源）")
-            }
-
-            val restoredNovel = repository.loadLatestNovelSnapshot()
-            if (restoredNovel != null) {
-                _novelScanSnapshot.value = restoredNovel
-                novelEngine.registerScannedSources(restoredNovel.items)
-                _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
-                _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
-                appendLog("小说源", "自动恢复上次小说源快照并挂载至书漫阁（可用 ${restoredNovel.availableCount} 源，含🔞成人专组）")
-            }
-
-            val restoredMusic = repository.loadLatestAudioSnapshot(AudioSourceKind.MUSIC)
-            if (restoredMusic != null) {
-                _musicSourceSnapshot.value = restoredMusic
-            }
-
-            val restoredAudiobook = repository.loadLatestAudioSnapshot(AudioSourceKind.AUDIOBOOK)
-            if (restoredAudiobook != null) {
-                _audiobookSourceSnapshot.value = restoredAudiobook
-            }
-
-            val restoredDanmu = repository.loadLatestDanmuSnapshot()
-            if (!restoredDanmu.isNullOrEmpty()) {
-                _danmuSources.value = restoredDanmu
-            }
-
+            reloadAllLatestSnapshotsIntoMemory(silent = false)
             _offlineMusicRecords.value = audioMediaEngine.getOfflineMusicRecords()
             refreshGlobalFavoritesState()
             refreshTelemetryOnce()
         }
+    }
+
+    /**
+     * 将 Room + GZIP 本地最新全 7 类扫描快照与输入状态同步加载至内存及书漫阁引擎（冷启动 & 备份还原后共用）
+     */
+    private suspend fun reloadAllLatestSnapshotsIntoMemory(silent: Boolean) {
+        _batchInputText.value = repository.batchInputTextFlow.first()
+
+        val restoredVod = repository.loadLatestSnapshot()
+        if (restoredVod != null) {
+            val (_, snap) = restoredVod
+            _roots.value = RepoTreeSorter.orderTree(snap.roots)
+            _exportedConfig.value = snap.exportedConfig
+            _statistics.value = snap.statistics
+            if (!silent) appendLog("影视源", "自动恢复上次影视源快照（可用 ${snap.statistics.exportableUniqueCount} 仓）")
+        } else if (silent) {
+            _roots.value = emptyList()
+            _exportedConfig.value = ExportedUrlsConfig(emptyList())
+            _statistics.value = ScanStatistics()
+        }
+
+        val restoredLive = repository.loadLatestLiveSnapshot()
+        if (restoredLive != null) {
+            val (_, liveSnap) = restoredLive
+            _liveSnapshot.value = liveSnap
+            _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+            if (!silent) appendLog("直播源", "自动恢复上次直播源快照（可用 ${liveSnap.availableCount} 台）")
+        } else if (silent) {
+            _liveSnapshot.value = null
+            _expandedLiveGroups.value = emptySet()
+        }
+
+        val restoredComic = repository.loadLatestComicSnapshot()
+        if (restoredComic != null) {
+            _comicSnapshot.value = restoredComic
+            comicReaderEngine.registerScannedSources(restoredComic.items)
+            _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+            _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
+            if (!silent) appendLog("漫画源", "自动恢复上次漫画源快照并挂载至书漫阁（可用 ${restoredComic.availableCount} 源）")
+        } else if (silent) {
+            _comicSnapshot.value = null
+            comicReaderEngine.registerScannedSources(emptyList())
+            _comicSourceOptions.value = comicReaderEngine.getAvailableSourceOptions()
+            _comicCategoryOptions.value = comicReaderEngine.getCategoriesForProvider(_comicReaderProvider.value)
+        }
+
+        val restoredNovel = repository.loadLatestNovelSnapshot()
+        if (restoredNovel != null) {
+            _novelScanSnapshot.value = restoredNovel
+            novelEngine.registerScannedSources(restoredNovel.items)
+            _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+            _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
+            if (!silent) appendLog("小说源", "自动恢复上次小说源快照并挂载至书漫阁（可用 ${restoredNovel.availableCount} 源，含🔞成人专组）")
+        } else if (silent) {
+            _novelScanSnapshot.value = null
+            novelEngine.registerScannedSources(emptyList())
+            _novelSourceOptions.value = novelEngine.getAvailableSourceOptions()
+            _novelCategoryOptions.value = novelEngine.getCategoriesForProvider(_novelProviderFilter.value)
+        }
+
+        val restoredMusic = repository.loadLatestAudioSnapshot(AudioSourceKind.MUSIC)
+        _musicSourceSnapshot.value = restoredMusic
+
+        val restoredAudiobook = repository.loadLatestAudioSnapshot(AudioSourceKind.AUDIOBOOK)
+        _audiobookSourceSnapshot.value = restoredAudiobook
+
+        val restoredDanmu = repository.loadLatestDanmuSnapshot()
+        _danmuSources.value = restoredDanmu.orEmpty()
     }
 
     fun openScanHistory() {
@@ -1766,37 +1786,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun switchNovelReaderChapter(targetIndex: Int) {
+    fun switchNovelReaderChapter(targetIndex: Int, openAtLastPage: Boolean = false) {
         val sess = _novelReaderSession.value ?: return
         if (targetIndex !in sess.chapters.indices) {
             emitToast(if (targetIndex < 0) "已经是第一章" else "已经是最后一章")
             return
         }
         val nextCh = sess.chapters[targetIndex]
-        // 若后台已提前预缓存了下一章正文，0ms 瞬时无缝切换！
-        val preloaded = sess.preloadedNextChapter?.takeIf { it.chapter.index == nextCh.index && it.contentText.isNotBlank() }
-        if (preloaded != null) {
-            saveNovelExactProgress(nextCh.index, 0, 0, 0, 0)
+        val initPageIdx = if (openAtLastPage) Int.MAX_VALUE else 0
+        val outgoingBlock = if (sess.contentText.isNotBlank()) {
+            NovelLoadedChapterBlock(sess.currentChapter, sess.contentText, sess.fromOfflineCache)
+        } else null
+
+        // 若后台已预缓存目标章（下一章或上一章），0ms 瞬时无缝切换，零等待！
+        val hitPreloaded = listOfNotNull(
+            sess.preloadedNextChapter,
+            sess.preloadedPrevChapter
+        ).firstOrNull { it.chapter.index == nextCh.index && it.contentText.isNotBlank() }
+            ?: sess.loadedBlocks.firstOrNull { it.chapter.index == nextCh.index && it.contentText.isNotBlank() }
+
+        if (hitPreloaded != null) {
+            saveNovelExactProgress(nextCh.index, 0, if (openAtLastPage) 0 else 0, 0, 0)
             _novelReaderSession.value = sess.copy(
                 currentChapter = nextCh,
-                contentText = preloaded.contentText,
-                preloadedNextChapter = null,
+                contentText = hitPreloaded.contentText,
+                loadedBlocks = listOf(hitPreloaded),
+                preloadedPrevChapter = if (targetIndex == sess.currentChapter.index + 1) outgoingBlock else sess.preloadedPrevChapter,
+                preloadedNextChapter = if (targetIndex == sess.currentChapter.index - 1) outgoingBlock else null,
                 initialCharOffset = 0,
-                initialPageIndex = 0,
+                initialPageIndex = initPageIdx,
                 initialScrollIndex = 0,
                 initialScrollOffset = 0,
                 highlightSnippet = "",
                 loading = false,
                 error = "",
-                fromOfflineCache = preloaded.fromOfflineCache
+                fromOfflineCache = hitPreloaded.fromOfflineCache
             )
+            preloadAdjacentNovelChapters()
             return
         }
 
         _novelReaderSession.value = sess.copy(
             currentChapter = nextCh,
             initialCharOffset = 0,
-            initialPageIndex = 0,
+            initialPageIndex = initPageIdx,
             initialScrollIndex = 0,
             initialScrollOffset = 0,
             highlightSnippet = "",
@@ -1804,29 +1837,116 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             error = ""
         )
         viewModelScope.launch {
-            loadNovelChapterIntoSession(sess.book, sess.chapters, nextCh)
+            loadNovelChapterIntoSession(
+                book = sess.book,
+                chapters = sess.chapters,
+                chapter = nextCh,
+                initialPageIndex = initPageIdx
+            )
         }
     }
 
     fun preloadNextNovelChapter() {
-        val sess = _novelReaderSession.value ?: return
-        if (sess.preloadingNext || sess.loading) return
-        val nextIdx = sess.currentChapter.index + 1
-        val nextCh = sess.chapters.getOrNull(nextIdx) ?: return
-        if (sess.preloadedNextChapter?.chapter?.index == nextIdx) return
+        preloadAdjacentNovelChapters()
+    }
 
+    /**
+     * 后台静默预缓存「下一章 + 上一章」，确保左右翻页与上下滚动到达章末时 0ms 无感自动进入下一章
+     */
+    private fun preloadAdjacentNovelChapters() {
+        val sess = _novelReaderSession.value ?: return
+        if (sess.preloadingNext || sess.loading || sess.chapters.isEmpty()) return
+        val baseNextIdx = (sess.loadedBlocks.lastOrNull()?.chapter?.index ?: sess.currentChapter.index) + 1
+        val prevIdx = sess.currentChapter.index - 1
+        val needNext = sess.chapters.getOrNull(baseNextIdx)
+            ?.takeIf { sess.preloadedNextChapter?.chapter?.index != baseNextIdx }
+        val needPrev = sess.chapters.getOrNull(prevIdx)
+            ?.takeIf { sess.preloadedPrevChapter?.chapter?.index != prevIdx }
+        if (needNext == null && needPrev == null) return
+
+        _novelReaderSession.value = sess.copy(preloadingNext = true)
+        viewModelScope.launch(threadPoolManager.probeIoDispatcher) {
+            val nextLoaded = needNext?.let { nCh ->
+                val (txt, off) = runCatching { novelEngine.loadChapterContent(sess.book, nCh) }.getOrDefault("" to false)
+                if (txt.isNotBlank()) NovelLoadedChapterBlock(nCh, txt, off) else null
+            }
+            val prevLoaded = needPrev?.let { pCh ->
+                val (txt, off) = runCatching { novelEngine.loadChapterContent(sess.book, pCh) }.getOrDefault("" to false)
+                if (txt.isNotBlank()) NovelLoadedChapterBlock(pCh, txt, off) else null
+            }
+            val latest = _novelReaderSession.value ?: return@launch
+            if (latest.book.id == sess.book.id) {
+                _novelReaderSession.value = latest.copy(
+                    preloadedNextChapter = nextLoaded ?: latest.preloadedNextChapter,
+                    preloadedPrevChapter = prevLoaded ?: latest.preloadedPrevChapter,
+                    preloadingNext = false
+                )
+            }
+        }
+    }
+
+    /**
+     * 竖向滚动模式滑至当前流末尾前自动调用：无缝将下一章直接追加到连续阅读流底部，无需停顿或跳回顶部！
+     */
+    fun appendNextNovelChapterToStream() {
+        val sess = _novelReaderSession.value ?: return
+        if (sess.loading || sess.chapters.isEmpty()) return
+        val lastChIdx = sess.loadedBlocks.lastOrNull()?.chapter?.index ?: sess.currentChapter.index
+        val nextIdx = lastChIdx + 1
+        val nextCh = sess.chapters.getOrNull(nextIdx) ?: return
+        if (sess.loadedBlocks.any { it.chapter.index == nextIdx }) return
+
+        val readyNext = sess.preloadedNextChapter?.takeIf { it.chapter.index == nextIdx && it.contentText.isNotBlank() }
+        if (readyNext != null) {
+            val baseBlocks = sess.loadedBlocks.ifEmpty {
+                listOf(NovelLoadedChapterBlock(sess.currentChapter, sess.contentText, sess.fromOfflineCache))
+            }
+            val merged = (baseBlocks + readyNext).takeLast(12)
+            _novelReaderSession.value = sess.copy(
+                loadedBlocks = merged,
+                preloadedNextChapter = null
+            )
+            preloadAdjacentNovelChapters()
+            return
+        }
+
+        if (sess.preloadingNext) return
         _novelReaderSession.value = sess.copy(preloadingNext = true)
         viewModelScope.launch(threadPoolManager.probeIoDispatcher) {
             val (text, fromOffline) = runCatching { novelEngine.loadChapterContent(sess.book, nextCh) }
                 .getOrDefault("" to false)
             val latest = _novelReaderSession.value ?: return@launch
-            if (latest.book.id == sess.book.id) {
+            if (latest.book.id != sess.book.id) return@launch
+            if (text.isNotBlank() && latest.loadedBlocks.none { it.chapter.index == nextIdx }) {
+                val baseBlocks = latest.loadedBlocks.ifEmpty {
+                    listOf(NovelLoadedChapterBlock(latest.currentChapter, latest.contentText, latest.fromOfflineCache))
+                }
+                val newBlock = NovelLoadedChapterBlock(nextCh, text, fromOffline)
                 _novelReaderSession.value = latest.copy(
-                    preloadedNextChapter = if (text.isNotBlank()) NovelLoadedChapterBlock(nextCh, text, fromOffline) else null,
+                    loadedBlocks = (baseBlocks + newBlock).takeLast(12),
+                    preloadedNextChapter = null,
                     preloadingNext = false
                 )
+                preloadAdjacentNovelChapters()
+            } else {
+                _novelReaderSession.value = latest.copy(preloadingNext = false)
             }
         }
+    }
+
+    /**
+     * 竖向连续滚动跨章时同步顶部可见章节标题与当前章指针
+     */
+    fun syncVisibleNovelStreamChapter(chapterIndex: Int) {
+        val sess = _novelReaderSession.value ?: return
+        if (sess.currentChapter.index == chapterIndex) return
+        val ch = sess.chapters.getOrNull(chapterIndex) ?: return
+        val blk = sess.loadedBlocks.firstOrNull { it.chapter.index == chapterIndex }
+        _novelReaderSession.value = sess.copy(
+            currentChapter = ch,
+            contentText = blk?.contentText ?: sess.contentText,
+            fromOfflineCache = blk?.fromOfflineCache ?: sess.fromOfflineCache
+        )
     }
 
     fun saveNovelExactProgress(
@@ -1894,6 +2014,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             chapters = chapters,
             currentChapter = chapter,
             contentText = text,
+            loadedBlocks = if (text.isNotBlank()) listOf(NovelLoadedChapterBlock(chapter, text, fromOffline)) else emptyList(),
             initialCharOffset = initialCharOffset,
             initialPageIndex = initialPageIndex,
             initialScrollIndex = initialScrollIndex,
@@ -1903,6 +2024,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             error = if (text.isBlank()) "本章正文加载失败，可点击「搜索其他书源」一键换源" else "",
             fromOfflineCache = fromOffline
         )
+        if (text.isNotBlank()) {
+            preloadAdjacentNovelChapters()
+        }
     }
 
     fun closeNovelReader() { _novelReaderSession.value = null }
@@ -3292,6 +3416,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 null
             }
         )
+    }
+
+    // ==================== V5.3 全量扫描数据备份与还原 ====================
+    fun prepareScanRestoreMode(mergeMode: Boolean) {
+        pendingScanRestoreMergeMode = mergeMode
+    }
+
+    fun writeScanDataBackupToUri(targetUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val bytes = repository.exportScanBackupBytes(unifiedFavoritesStore)
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: error("无法写入目标备份文件")
+                bytes.size
+            }.onSuccess { sizeBytes ->
+                val kb = "%.1f KB".format(sizeBytes / 1024.0)
+                withContext(Dispatchers.Main) {
+                    appendLog("数据备份", "已导出全量扫描数据备份（$kb，含全7类扫描历史、自定义源与收藏进度）")
+                    emitToast("✅ 扫描数据备份成功（$kb）！可在任意设备一键还原")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    appendLog("数据备份", "导出备份失败：${err.message}", isError = true)
+                    emitToast("备份失败：${err.message}")
+                }
+            }
+        }
+    }
+
+    fun importScanDataBackupFromUri(sourceUri: Uri) {
+        val mergeMode = pendingScanRestoreMergeMode
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val rawBytes = getApplication<Application>().contentResolver.openInputStream(sourceUri)?.use { inp ->
+                    inp.readBytes()
+                } ?: error("无法读取所选备份文件")
+                repository.importScanBackupBytes(
+                    rawBytes = rawBytes,
+                    favoritesStore = unifiedFavoritesStore,
+                    mergeMode = mergeMode
+                )
+            }.onSuccess { summary ->
+                withContext(Dispatchers.Main) {
+                    reloadAllLatestSnapshotsIntoMemory(silent = true)
+                    refreshGlobalFavoritesState()
+                    val modeLabel = if (mergeMode) "智能合并" else "完整覆盖"
+                    appendLog(
+                        "数据还原",
+                        "${modeLabel}还原完成：恢复快照 ${summary.restoredSnapshots} 份（当前共 ${summary.totalHistoryAfterRestore} 份）、自定义种子 ${summary.customSeedCount} 条、收藏 ${summary.favoritesCount} 项"
+                    )
+                    emitToast("✅ 扫描数据还原成功！已恢复并挂载全部最新源快照（共 ${summary.totalHistoryAfterRestore} 份记录）")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    appendLog("数据还原", "导入还原失败：${err.message}", isError = true)
+                    emitToast("还原失败：${err.message}")
+                }
+            }
+        }
     }
 
     // ==================== 通用辅助方法 ====================

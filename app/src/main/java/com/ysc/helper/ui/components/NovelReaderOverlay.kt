@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -65,11 +67,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -91,12 +95,39 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ysc.helper.model.NovelLoadedChapterBlock
 import com.ysc.helper.model.NovelReaderSession
 import com.ysc.helper.ui.theme.PrimaryBlue
 import com.ysc.helper.ui.theme.StatusOkGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private sealed interface NovelVerticalStreamRow {
+    val key: String
+    val chapterIndex: Int
+    val charOffset: Int
+    val localScrollIndex: Int
+
+    data class Header(
+        override val key: String,
+        override val chapterIndex: Int,
+        val title: String,
+        val isFirstBlock: Boolean
+    ) : NovelVerticalStreamRow {
+        override val charOffset: Int = 0
+        override val localScrollIndex: Int = 0
+    }
+
+    data class Paragraph(
+        override val key: String,
+        override val chapterIndex: Int,
+        override val charOffset: Int,
+        override val localScrollIndex: Int,
+        val text: String
+    ) : NovelVerticalStreamRow
+}
 
 enum class NovelPageTurnMode(val label: String) {
     HORIZONTAL_PAGER("左右翻页"),
@@ -356,6 +387,9 @@ fun NovelReaderOverlay(
     onDownloadBook: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
+    onPrevChapterAtEnd: () -> Unit = onPrevChapter,
+    onAppendNextChapterStream: () -> Unit = onNextChapter,
+    onSyncStreamChapter: (Int) -> Unit = {},
     onPreloadNextChapter: () -> Unit,
     onSaveExactProgress: (
         chapterIndex: Int,
@@ -561,14 +595,152 @@ fun NovelReaderOverlay(
                 }
             }
 
+            val hasNextChapter = session.chapters.isNotEmpty() && session.currentChapter.index < session.chapters.lastIndex
+            val hasPrevChapter = session.chapters.isNotEmpty() && session.currentChapter.index > 0
+            val enableVirtualNextSlot = autoLoadNextChapter && hasNextChapter && !session.loading && rawContent.isNotBlank()
+            val totalPagerSlots = pages.size + (if (enableVirtualNextSlot) 1 else 0)
+
+            // 预排版下一章第 1 页：左滑翻过本章末页时，手指下直接滑出下一章真实标题与第 1 页正文，0 闪烁无缝连读！
+            val preloadedNextBlock = session.preloadedNextChapter?.takeIf {
+                it.chapter.index == session.currentChapter.index + 1 && it.contentText.isNotBlank()
+            }
+            val nextChapterFirstPageText = remember(
+                preloadedNextBlock?.chapter?.index,
+                preloadedNextBlock?.contentText,
+                viewportWidthPx,
+                viewportHeightPx,
+                bodyTextStyle,
+                chapterTitleStyle,
+                density.density,
+                density.fontScale
+            ) {
+                if (preloadedNextBlock == null) {
+                    null
+                } else {
+                    val normNext = normalizeNovelChapterForPagination(preloadedNextBlock.contentText)
+                    if (normNext.displayBody.isBlank()) {
+                        ""
+                    } else {
+                        val safeWidth = viewportWidthPx.coerceAtLeast(180)
+                        val nextTitle = preloadedNextBlock.chapter.title.ifBlank { "正文" }
+                        val titleMeasured = textMeasurer.measure(
+                            text = AnnotatedString(nextTitle),
+                            style = chapterTitleStyle,
+                            constraints = Constraints(maxWidth = safeWidth)
+                        )
+                        val firstBudget = (viewportHeightPx - titleMeasured.size.height - titleGapPx - 2).toFloat()
+                        val bodyLayout = textMeasurer.measure(
+                            text = AnnotatedString(normNext.displayBody),
+                            style = bodyTextStyle,
+                            constraints = Constraints(maxWidth = safeWidth)
+                        )
+                        val lc = bodyLayout.lineCount
+                        val tops = FloatArray(lc) { bodyLayout.getLineTop(it) }
+                        val bottoms = FloatArray(lc) { bodyLayout.getLineBottom(it) }
+                        val starts = IntArray(lc) { bodyLayout.getLineStart(it) }
+                        val ends = IntArray(lc) { bodyLayout.getLineEnd(it, visibleEnd = false) }
+                        packMeasuredLinesIntoPages(
+                            norm = normNext,
+                            lineTops = tops,
+                            lineBottoms = bottoms,
+                            lineStarts = starts,
+                            lineEnds = ends,
+                            firstPageBudgetPx = firstBudget,
+                            normalPageBudgetPx = (viewportHeightPx - 2).toFloat()
+                        ).firstOrNull()?.text.orEmpty()
+                    }
+                }
+            }
+
+            // 竖向连续滚动多章拼接流：滑动中自动将下一章直接续接到底部，彻底告别手动点下一章与跳回顶部
+            val streamBlocks = remember(session.loadedBlocks, session.currentChapter, rawContent, session.fromOfflineCache) {
+                session.loadedBlocks.ifEmpty {
+                    if (rawContent.isNotBlank()) {
+                        listOf(NovelLoadedChapterBlock(session.currentChapter, rawContent, session.fromOfflineCache))
+                    } else emptyList()
+                }
+            }
+            val streamRows = remember(streamBlocks) {
+                val rows = ArrayList<NovelVerticalStreamRow>(streamBlocks.size * 32)
+                streamBlocks.forEachIndexed { blkIdx, blk ->
+                    rows.add(
+                        NovelVerticalStreamRow.Header(
+                            key = "hdr_${blk.chapter.index}",
+                            chapterIndex = blk.chapter.index,
+                            title = blk.chapter.title,
+                            isFirstBlock = blkIdx == 0
+                        )
+                    )
+                    val blkParas = blk.contentText.lines().map { it.trim().trim('\u3000') }.filter { it.isNotEmpty() }
+                    var searchPos = 0
+                    blkParas.forEachIndexed { pIdx, p ->
+                        val found = blk.contentText.indexOf(p, searchPos)
+                        val charOff = if (found >= 0) {
+                            searchPos = found + p.length
+                            found
+                        } else searchPos
+                        rows.add(
+                            NovelVerticalStreamRow.Paragraph(
+                                key = "p_${blk.chapter.index}_$pIdx",
+                                chapterIndex = blk.chapter.index,
+                                charOffset = charOff,
+                                localScrollIndex = pIdx + 1,
+                                text = p
+                            )
+                        )
+                    }
+                }
+                rows
+            }
+
             val pagerState = rememberPagerState(
                 initialPage = initialPageForChapter.coerceIn(0, (pages.size - 1).coerceAtLeast(0)),
-                pageCount = { pages.size.coerceAtLeast(1) }
+                pageCount = { totalPagerSlots.coerceAtLeast(1) }
             )
+
+            val latestSession by rememberUpdatedState(session)
+            val latestPages by rememberUpdatedState(pages)
+            val latestAutoNext by rememberUpdatedState(autoLoadNextChapter)
+            val latestShowHud by rememberUpdatedState(showHud)
+            val latestOnNextChapter by rememberUpdatedState(onNextChapter)
+            val latestOnPrevAtEnd by rememberUpdatedState(onPrevChapterAtEnd)
+            val latestOnAppendStream by rememberUpdatedState(onAppendNextChapterStream)
+            val latestOnSyncStreamChapter by rememberUpdatedState(onSyncStreamChapter)
+
+            // 读到本章倒数第 2 页时二次确保下一章已预缓存就绪
+            LaunchedEffect(pagerState.currentPage, pages.size, session.currentChapter.index) {
+                if (!session.loading && rawContent.isNotBlank() && pagerState.currentPage >= (pages.lastIndex - 1).coerceAtLeast(0)) {
+                    onPreloadNextChapter()
+                }
+            }
+
+            // 左右翻页：滑入末尾虚拟衔接页并停稳后，0ms 自动提交切换至下一章第 1 页！
+            var committedVirtualNext by remember(session.currentChapter.index) { mutableStateOf(false) }
+            LaunchedEffect(
+                pagerState.settledPage,
+                pagerState.isScrollInProgress,
+                pages.size,
+                session.currentChapter.index,
+                enableVirtualNextSlot
+            ) {
+                if (enableVirtualNextSlot &&
+                    !pagerState.isScrollInProgress &&
+                    pagerState.settledPage >= pages.size &&
+                    !committedVirtualNext
+                ) {
+                    committedVirtualNext = true
+                    latestOnNextChapter()
+                }
+            }
 
             // 章节或断点切换后立即同步定位到精确页码 / 滚动段落（无需手动翻找）
             var restoredChapterToken by remember { mutableStateOf("") }
-            val currentToken = "${session.book.id}#${session.currentChapter.index}#${rawContent.length}#${session.initialCharOffset}"
+            val firstBlockIdx = streamBlocks.firstOrNull()?.chapter?.index ?: session.currentChapter.index
+            val currentToken = if (pageTurnMode == NovelPageTurnMode.HORIZONTAL_PAGER) {
+                "P#${session.book.id}#${session.currentChapter.index}#${rawContent.length}#${session.initialCharOffset}#${session.initialPageIndex}"
+            } else {
+                "S#${session.book.id}#$firstBlockIdx#${session.initialCharOffset}#${session.initialScrollIndex}"
+            }
             LaunchedEffect(currentToken, pages.size, pageTurnMode) {
                 if (rawContent.isBlank()) return@LaunchedEffect
                 if (restoredChapterToken != currentToken) {
@@ -581,54 +753,71 @@ fun NovelReaderOverlay(
                     if (pageTurnMode == NovelPageTurnMode.HORIZONTAL_PAGER) {
                         pagerState.scrollToPage(targetPage)
                     } else {
-                        val targetPara = when {
-                            session.initialScrollIndex > 0 -> session.initialScrollIndex.coerceIn(0, paragraphs.size)
+                        val targetRowIdx = when {
+                            session.initialScrollIndex > 0 -> session.initialScrollIndex.coerceIn(0, (streamRows.size - 1).coerceAtLeast(0))
                             session.initialCharOffset > 0 -> {
-                                val pIdx = paragraphOffsets.indexOfLast { it <= session.initialCharOffset }.coerceAtLeast(0)
-                                (pIdx + 1).coerceAtMost(paragraphs.size)
+                                val hit = streamRows.indexOfLast {
+                                    it.chapterIndex == session.currentChapter.index && it.charOffset <= session.initialCharOffset
+                                }
+                                hit.coerceAtLeast(0)
                             }
                             else -> 0
                         }
-                        listState.scrollToItem(targetPara, session.initialScrollOffset.coerceAtLeast(0))
+                        listState.scrollToItem(targetRowIdx, session.initialScrollOffset.coerceAtLeast(0))
                     }
                 }
             }
 
-            // 实时持久化精确进度（防抖 + 退出立即落盘）
+            // 实时持久化精确进度（兼容左右翻页与多章连续竖滚）
             val currentPagerPage = pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
             val currentVerticalIdx by remember { derivedStateOf { listState.firstVisibleItemIndex } }
             val currentVerticalOffset by remember { derivedStateOf { listState.firstVisibleItemScrollOffset } }
+            val visibleStreamRow = streamRows.getOrNull(currentVerticalIdx)
+            val activeChapterIndex = if (pageTurnMode == NovelPageTurnMode.VERTICAL_SCROLL && visibleStreamRow != null) {
+                visibleStreamRow.chapterIndex
+            } else {
+                session.currentChapter.index
+            }
+
+            LaunchedEffect(pageTurnMode, activeChapterIndex) {
+                if (pageTurnMode == NovelPageTurnMode.VERTICAL_SCROLL && !session.loading && rawContent.isNotBlank()) {
+                    latestOnSyncStreamChapter(activeChapterIndex)
+                }
+            }
 
             val activeCharOffset = remember(
                 pageTurnMode,
                 currentPagerPage,
                 pages,
-                currentVerticalIdx,
-                paragraphOffsets
+                visibleStreamRow
             ) {
                 if (pageTurnMode == NovelPageTurnMode.HORIZONTAL_PAGER) {
                     pages.getOrNull(currentPagerPage)?.startCharOffset ?: 0
                 } else {
-                    val pIdx = (currentVerticalIdx - 1).coerceIn(0, (paragraphOffsets.size - 1).coerceAtLeast(0))
-                    if (currentVerticalIdx <= 0) 0 else paragraphOffsets.getOrElse(pIdx) { 0 }
+                    visibleStreamRow?.charOffset ?: 0
                 }
+            }
+            val activeLocalScrollIdx = if (pageTurnMode == NovelPageTurnMode.VERTICAL_SCROLL) {
+                visibleStreamRow?.localScrollIndex ?: 0
+            } else {
+                currentVerticalIdx
             }
 
             LaunchedEffect(
-                session.currentChapter.index,
+                activeChapterIndex,
                 activeCharOffset,
                 currentPagerPage,
-                currentVerticalIdx,
+                activeLocalScrollIdx,
                 currentVerticalOffset,
                 rawContent.isNotEmpty()
             ) {
                 if (rawContent.isEmpty() || session.loading) return@LaunchedEffect
                 delay(280)
                 onSaveExactProgress(
-                    session.currentChapter.index,
+                    activeChapterIndex,
                     activeCharOffset,
                     currentPagerPage,
-                    currentVerticalIdx,
+                    activeLocalScrollIdx,
                     currentVerticalOffset
                 )
             }
@@ -637,17 +826,17 @@ fun NovelReaderOverlay(
                 onDispose {
                     if (rawContent.isNotEmpty()) {
                         onSaveExactProgress(
-                            session.currentChapter.index,
+                            activeChapterIndex,
                             activeCharOffset,
                             currentPagerPage,
-                            currentVerticalIdx,
+                            activeLocalScrollIdx,
                             currentVerticalOffset
                         )
                     }
                 }
             }
 
-            // 自动翻页定时器 + 章末自动加载下一章
+            // 自动翻页定时器 + 章末自动无缝衔接下一章
             var autoProgressFraction by remember { mutableFloatStateOf(0f) }
             LaunchedEffect(
                 autoPageTurnEnabled,
@@ -674,8 +863,12 @@ fun NovelReaderOverlay(
                         if (!autoPageTurnEnabled || showHud) break
                         if (pagerState.currentPage < pages.lastIndex) {
                             pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                        } else if (autoLoadNextChapter && session.currentChapter.index < session.chapters.lastIndex) {
-                            onNextChapter()
+                        } else if (autoLoadNextChapter && latestSession.currentChapter.index < latestSession.chapters.lastIndex) {
+                            if (pagerState.pageCount > pages.size) {
+                                pagerState.animateScrollToPage(pages.size)
+                            } else {
+                                latestOnNextChapter()
+                            }
                             break
                         } else {
                             autoPageTurnEnabled = false
@@ -683,33 +876,44 @@ fun NovelReaderOverlay(
                         }
                     }
                 } else {
-                    // 竖滚模式平滑自动滚屏 + 触底自动加载下一章
+                    // 竖滚模式平滑自动滚屏 + 连续流自动续章
                     val pxPerTick = (120f / autoPageIntervalSec.coerceAtLeast(3f)).coerceIn(4f, 42f)
                     while (autoPageTurnEnabled && !showHud) {
                         delay(45)
                         val scrolled = listState.scrollBy(pxPerTick)
                         if (scrolled < 0.5f && !listState.canScrollForward) {
-                            if (autoLoadNextChapter && session.currentChapter.index < session.chapters.lastIndex) {
+                            val lastBlkIdx = streamBlocks.lastOrNull()?.chapter?.index ?: latestSession.currentChapter.index
+                            if (autoLoadNextChapter && lastBlkIdx < latestSession.chapters.lastIndex) {
+                                latestOnAppendStream()
                                 delay(350)
-                                onNextChapter()
                             } else {
                                 autoPageTurnEnabled = false
+                                break
                             }
-                            break
                         }
                     }
                 }
             }
 
-            // 竖向滚动滑到底部时自动无缝加载下一章（当开启 autoLoadNextChapter 时）
-            val verticalReachedBottom by remember {
+            // 竖向连续滚动：距离当前已加载流末尾 ≤ 8 段时立即后台无缝续接下一章！
+            val lastVisibleStreamIdx by remember {
                 derivedStateOf {
-                    val info = listState.layoutInfo
-                    val lastVis = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                    info.totalItemsCount > 2 && lastVis >= info.totalItemsCount - 1 && !listState.canScrollForward
+                    listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                 }
             }
-            var autoAdvancingLock by remember(session.currentChapter.index) { mutableStateOf(false) }
+            LaunchedEffect(pageTurnMode, lastVisibleStreamIdx, streamRows.size, streamBlocks.size, autoLoadNextChapter) {
+                if (pageTurnMode == NovelPageTurnMode.VERTICAL_SCROLL &&
+                    autoLoadNextChapter &&
+                    !session.loading &&
+                    streamRows.isNotEmpty()
+                ) {
+                    val lastLoadedChIdx = streamBlocks.lastOrNull()?.chapter?.index ?: session.currentChapter.index
+                    val remainingRows = (streamRows.lastIndex - lastVisibleStreamIdx).coerceAtLeast(0)
+                    if (remainingRows <= 8 && lastLoadedChIdx < session.chapters.lastIndex) {
+                        latestOnAppendStream()
+                    }
+                }
+            }
 
             // 正文渲染主区
             when {
@@ -749,22 +953,49 @@ fun NovelReaderOverlay(
                     }
                 }
                 pageTurnMode == NovelPageTurnMode.HORIZONTAL_PAGER -> {
-                    // 左右翻页模式（手势滑动 + 左1/3上一页、中1/3呼出菜单、右1/3下一页；像素级满屏排版无半屏留白）
+                    // 左右翻页模式（左滑/右1/3点击章末无缝直入下一章第1页；右滑/左1/3点击章首直返上一章末页）
                     val chTitle = session.currentChapter.title
                     val safePageIdx = pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                     val totalCh = session.chapters.size.coerceAtLeast(1)
                     val bookPct = (((session.currentChapter.index + (safePageIdx + 1f) / pages.size.coerceAtLeast(1)) / totalCh) * 100f)
                         .coerceIn(0f, 100f)
+                    val prevSwipeThresholdPx = with(density) { 68.dp.toPx() }
 
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(pages.size, session.currentChapter.index, autoLoadNextChapter, showHud) {
+                            // 章首第 1 页向右横滑 -> 自动翻回上一章最后一页（实体书手感）
+                            .pointerInput(pagerState.currentPage, hasPrevChapter, prevSwipeThresholdPx) {
+                                if (pagerState.currentPage != 0 || !hasPrevChapter) return@pointerInput
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    val startX = down.position.x
+                                    val startY = down.position.y
+                                    var lastX = startX
+                                    var lastY = startY
+                                    do {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                                        if (change != null) {
+                                            lastX = change.position.x
+                                            lastY = change.position.y
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                    val dx = lastX - startX
+                                    val dy = lastY - startY
+                                    if (dx > prevSwipeThresholdPx && dx > abs(dy) * 1.4f && latestAutoNext) {
+                                        latestOnPrevAtEnd()
+                                    }
+                                }
+                            }
+                            .pointerInput(Unit) {
                                 detectTapGestures { offset ->
                                     val w = size.width.toFloat().coerceAtLeast(1f)
                                     val ratio = offset.x / w
+                                    val curSess = latestSession
+                                    val curPages = latestPages
                                     when {
-                                        showHud -> {
+                                        latestShowHud -> {
                                             showHud = false
                                             showSettingsPanel = false
                                         }
@@ -772,24 +1003,28 @@ fun NovelReaderOverlay(
                                             scope.launch {
                                                 if (pagerState.currentPage > 0) {
                                                     pagerState.animateScrollToPage(pagerState.currentPage - 1)
-                                                } else if (session.currentChapter.index > 0) {
-                                                    onPrevChapter()
+                                                } else if (curSess.currentChapter.index > 0) {
+                                                    latestOnPrevAtEnd()
                                                 }
                                             }
                                         }
                                         ratio > 0.68f -> {
                                             scope.launch {
-                                                if (pagerState.currentPage < pages.lastIndex) {
+                                                if (pagerState.currentPage < curPages.lastIndex) {
                                                     pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                                                } else if (autoLoadNextChapter && session.currentChapter.index < session.chapters.lastIndex) {
-                                                    onNextChapter()
+                                                } else if (curSess.chapters.isNotEmpty() && curSess.currentChapter.index < curSess.chapters.lastIndex) {
+                                                    if (latestAutoNext && pagerState.pageCount > curPages.size) {
+                                                        pagerState.animateScrollToPage(curPages.size)
+                                                    } else {
+                                                        latestOnNextChapter()
+                                                    }
                                                 } else {
                                                     showHud = true
                                                 }
                                             }
                                         }
                                         else -> {
-                                            showHud = !showHud
+                                            showHud = !latestShowHud
                                             if (!showHud) showSettingsPanel = false
                                         }
                                     }
@@ -797,16 +1032,24 @@ fun NovelReaderOverlay(
                             }
                             .padding(horizontal = 18.dp, vertical = 10.dp)
                     ) {
+                        val showingVirtualNext = pagerState.currentPage >= pages.size
+                        val headerTinyTitle = if (showingVirtualNext) {
+                            preloadedNextBlock?.chapter?.title
+                                ?: session.chapters.getOrNull(session.currentChapter.index + 1)?.title
+                                ?: chTitle
+                        } else {
+                            chTitle
+                        }
                         // 极简顶部微型章节角标（仅1行微弱文字，真全屏阅读感）
                         Text(
-                            text = chTitle,
+                            text = headerTinyTitle,
                             color = theme.fg.copy(alpha = 0.45f),
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
 
-                        // 正文满屏分页区：直接实测真实像素宽高，确保每一页自顶到底铺满整块阅读视口
+                        // 正文满屏分页区：直接实测真实像素宽高，并在末尾无缝挂载下一章第1页虚拟过渡槽
                         HorizontalPager(
                             state = pagerState,
                             modifier = Modifier
@@ -819,38 +1062,83 @@ fun NovelReaderOverlay(
                                     }
                                 }
                         ) { pageIdx ->
-                            val page = pages.getOrNull(pageIdx)
-                            Column(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalArrangement = Arrangement.Top
-                            ) {
-                                if (pageIdx == 0) {
-                                    Text(
-                                        text = chTitle.ifBlank { "正文" },
-                                        color = theme.fg,
-                                        style = chapterTitleStyle,
-                                        modifier = Modifier.padding(bottom = 8.dp)
-                                    )
-                                }
-                                val bodyText = page?.text.orEmpty()
-                                if (session.highlightSnippet.isNotBlank()) {
-                                    Text(
-                                        text = buildHighlightedAnnotatedText(bodyText, session.highlightSnippet),
-                                        color = theme.fg,
-                                        style = bodyTextStyle,
-                                        softWrap = true,
-                                        overflow = TextOverflow.Clip,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                            if (pageIdx >= pages.size) {
+                                // 虚拟衔接槽：已预缓存则直接渲染下一章第 1 页真实图文，滑动停稳瞬间 0ms 接管！
+                                val nextMeta = session.chapters.getOrNull(session.currentChapter.index + 1)
+                                if (nextChapterFirstPageText != null && preloadedNextBlock != null) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.Top
+                                    ) {
+                                        Text(
+                                            text = preloadedNextBlock.chapter.title.ifBlank { "正文" },
+                                            color = theme.fg,
+                                            style = chapterTitleStyle,
+                                            modifier = Modifier.padding(bottom = 8.dp)
+                                        )
+                                        Text(
+                                            text = nextChapterFirstPageText,
+                                            color = theme.fg,
+                                            style = bodyTextStyle,
+                                            softWrap = true,
+                                            overflow = TextOverflow.Clip,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 } else {
-                                    Text(
-                                        text = bodyText,
-                                        color = theme.fg,
-                                        style = bodyTextStyle,
-                                        softWrap = true,
-                                        overflow = TextOverflow.Clip,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            CircularProgressIndicator(
+                                                color = PrimaryBlue,
+                                                modifier = Modifier.size(28.dp),
+                                                strokeWidth = 2.5.dp
+                                            )
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                text = "正在自动加载下一章：${nextMeta?.title.orEmpty()}",
+                                                color = theme.fg.copy(alpha = 0.78f),
+                                                fontSize = 13.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                val page = pages.getOrNull(pageIdx)
+                                Column(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalArrangement = Arrangement.Top
+                                ) {
+                                    if (pageIdx == 0) {
+                                        Text(
+                                            text = chTitle.ifBlank { "正文" },
+                                            color = theme.fg,
+                                            style = chapterTitleStyle,
+                                            modifier = Modifier.padding(bottom = 8.dp)
+                                        )
+                                    }
+                                    val bodyText = page?.text.orEmpty()
+                                    if (session.highlightSnippet.isNotBlank()) {
+                                        Text(
+                                            text = buildHighlightedAnnotatedText(bodyText, session.highlightSnippet),
+                                            color = theme.fg,
+                                            style = bodyTextStyle,
+                                            softWrap = true,
+                                            overflow = TextOverflow.Clip,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        Text(
+                                            text = bodyText,
+                                            color = theme.fg,
+                                            style = bodyTextStyle,
+                                            softWrap = true,
+                                            overflow = TextOverflow.Clip,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -878,8 +1166,9 @@ fun NovelReaderOverlay(
                     }
                 }
                 else -> {
-                    // 上下滚动模式（点击屏幕呼出/隐藏工具栏 + 到底部自动加载下一章）
-                    val chTitle = session.currentChapter.title
+                    // 上下滚动模式：多章节无缝连续流（距末尾 ≤ 8 段自动预拉并拼接下一章，一路往下滑到底无需停顿！）
+                    val lastStreamChIdx = streamBlocks.lastOrNull()?.chapter?.index ?: session.currentChapter.index
+                    val hasMoreStreamChapters = session.chapters.isNotEmpty() && lastStreamChIdx < session.chapters.lastIndex
 
                     LazyColumn(
                         state = listState,
@@ -891,63 +1180,80 @@ fun NovelReaderOverlay(
                             },
                         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 22.dp)
                     ) {
-                        item(key = "chapter_header_${session.currentChapter.index}") {
-                            Text(
-                                text = chTitle,
-                                color = theme.fg,
-                                fontSize = (fontSizeSp + 4).sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(bottom = 14.dp)
-                            )
-                        }
-                        itemsIndexed(paragraphs) { idx, para ->
-                            val formatted = "　　$para"
-                            if (session.highlightSnippet.isNotBlank()) {
-                                Text(
-                                    text = buildHighlightedAnnotatedText(formatted, session.highlightSnippet),
-                                    color = theme.fg,
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.72).sp,
-                                    modifier = Modifier.padding(bottom = 12.dp)
-                                )
-                            } else {
-                                Text(
-                                    text = formatted,
-                                    color = theme.fg,
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.72).sp,
-                                    modifier = Modifier.padding(bottom = 12.dp)
-                                )
-                            }
-                            if (idx == (paragraphs.size * 0.7).toInt()) {
-                                LaunchedEffect(session.currentChapter.index) { onPreloadNextChapter() }
-                            }
-                        }
-                        item(key = "chapter_footer_${session.currentChapter.index}") {
-                            LaunchedEffect(verticalReachedBottom, autoLoadNextChapter, session.currentChapter.index) {
-                                if (verticalReachedBottom && autoLoadNextChapter &&
-                                    !autoAdvancingLock && session.currentChapter.index < session.chapters.lastIndex
-                                ) {
-                                    autoAdvancingLock = true
-                                    delay(320)
-                                    onNextChapter()
+                        itemsIndexed(
+                            items = streamRows,
+                            key = { _, row -> row.key }
+                        ) { _, row ->
+                            when (row) {
+                                is NovelVerticalStreamRow.Header -> {
+                                    if (!row.isFirstBlock) {
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                        HorizontalDivider(color = theme.fg.copy(alpha = 0.14f))
+                                        Spacer(modifier = Modifier.height(18.dp))
+                                    }
+                                    Text(
+                                        text = row.title.ifBlank { "第 ${row.chapterIndex + 1} 章" },
+                                        color = theme.fg,
+                                        fontSize = (fontSizeSp + 4).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(bottom = 14.dp)
+                                    )
+                                }
+                                is NovelVerticalStreamRow.Paragraph -> {
+                                    val formatted = "　　${row.text}"
+                                    if (session.highlightSnippet.isNotBlank()) {
+                                        Text(
+                                            text = buildHighlightedAnnotatedText(formatted, session.highlightSnippet),
+                                            color = theme.fg,
+                                            fontSize = fontSizeSp.sp,
+                                            lineHeight = (fontSizeSp * 1.72).sp,
+                                            modifier = Modifier.padding(bottom = 12.dp)
+                                        )
+                                    } else {
+                                        Text(
+                                            text = formatted,
+                                            color = theme.fg,
+                                            fontSize = fontSizeSp.sp,
+                                            lineHeight = (fontSizeSp * 1.72).sp,
+                                            modifier = Modifier.padding(bottom = 12.dp)
+                                        )
+                                    }
                                 }
                             }
+                        }
+                        item(key = "stream_tail_$lastStreamChIdx") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 22.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                OutlinedButton(onClick = onPrevChapter) {
-                                    Icon(Icons.Default.SkipPrevious, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("上一章")
-                                }
-                                Button(onClick = onNextChapter) {
-                                    Text(if (autoLoadNextChapter) "正在自动续接下一章..." else "下一章")
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Icon(Icons.Default.SkipNext, contentDescription = null)
+                                if (hasMoreStreamChapters && autoLoadNextChapter) {
+                                    CircularProgressIndicator(
+                                        color = PrimaryBlue,
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    val nextTitle = session.chapters.getOrNull(lastStreamChIdx + 1)?.title.orEmpty()
+                                    Text(
+                                        text = "正在自动无缝续接下一章：$nextTitle",
+                                        color = theme.fg.copy(alpha = 0.65f),
+                                        fontSize = 12.5.sp
+                                    )
+                                } else if (!hasMoreStreamChapters) {
+                                    Text(
+                                        text = "—— 已读至全书最新章节 ——",
+                                        color = theme.fg.copy(alpha = 0.55f),
+                                        fontSize = 12.5.sp
+                                    )
+                                } else {
+                                    Button(onClick = onAppendNextChapterStream) {
+                                        Text("加载下一章")
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Icon(Icons.Default.SkipNext, contentDescription = null)
+                                    }
                                 }
                             }
                         }

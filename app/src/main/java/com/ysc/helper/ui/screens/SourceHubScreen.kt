@@ -25,6 +25,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
@@ -210,6 +212,8 @@ fun SourceHubScreen(
     danmuSources: List<DanmuSourceItem>,
     onStartDanmuProbe: () -> Unit,
     onCopyAllDanmuJson: () -> Unit,
+    onExportScanBackup: () -> Unit = {},
+    onImportScanBackupMerge: () -> Unit = {},
     onCopyText: (String) -> Unit
 ) {
     var collapseUpper by rememberSaveable { mutableStateOf(false) }
@@ -236,11 +240,13 @@ fun SourceHubScreen(
             .fillMaxSize()
             .nestedScroll(nestedScrollConnection)
     ) {
-        // 1. 顶部全分类独立统计矩阵 + 扫描历史直达入口
+        // 1. 顶部全分类独立统计矩阵 + 备份/还原/扫描历史直达入口
         SurfaceSourceSubBar(
             activeSubTab = activeSubTab,
             onSelectSubTab = onSelectSubTab,
             onOpenScanHistory = onOpenScanHistory,
+            onExportScanBackup = onExportScanBackup,
+            onImportScanBackupMerge = onImportScanBackupMerge,
             vodAvailable = vodStatistics.exportableUniqueCount,
             liveAvailable = liveSnapshot?.availableCount ?: 0,
             comicAvailable = comicSnapshot?.availableCount ?: 0,
@@ -432,6 +438,8 @@ private fun SurfaceSourceSubBar(
     activeSubTab: SourceHubSubTab,
     onSelectSubTab: (SourceHubSubTab) -> Unit,
     onOpenScanHistory: () -> Unit,
+    onExportScanBackup: () -> Unit,
+    onImportScanBackupMerge: () -> Unit,
     vodAvailable: Int,
     liveAvailable: Int,
     comicAvailable: Int,
@@ -444,7 +452,7 @@ private fun SurfaceSourceSubBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
@@ -476,15 +484,35 @@ private fun SurfaceSourceSubBar(
                 )
             }
         }
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(4.dp))
         OutlinedButton(
-            onClick = onOpenScanHistory,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            onClick = onExportScanBackup,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
             modifier = Modifier.height(30.dp)
         ) {
-            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(14.dp))
+            Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(13.dp))
             Spacer(modifier = Modifier.width(2.dp))
-            Text("历史", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text("备份", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(modifier = Modifier.width(4.dp))
+        OutlinedButton(
+            onClick = onImportScanBackupMerge,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.height(30.dp)
+        ) {
+            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(13.dp))
+            Spacer(modifier = Modifier.width(2.dp))
+            Text("还原", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(modifier = Modifier.width(4.dp))
+        OutlinedButton(
+            onClick = onOpenScanHistory,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            modifier = Modifier.height(30.dp)
+        ) {
+            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(13.dp))
+            Spacer(modifier = Modifier.width(2.dp))
+            Text("历史", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

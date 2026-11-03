@@ -74,6 +74,8 @@ fun MainScreen(
     onRequestCreateOfflineMusicDocument: (defaultFileName: String) -> Unit,
     onRequestOpenLocalLrcFile: () -> Unit,
     onRequestCreateFavoritesBackupDocument: () -> Unit,
+    onRequestCreateScanBackupDocument: () -> Unit,
+    onRequestOpenScanBackupFile: (mergeMode: Boolean) -> Unit,
     onCopyToClipboard: (label: String, text: String) -> Unit
 ) {
     val activeTab by viewModel.activeTab.collectAsState()
@@ -216,7 +218,7 @@ fun MainScreen(
                     title = {
                         Column {
                             Text(
-                                text = "影视仓接口助手 V5.2.0",
+                                text = "影视仓接口助手 V5.3.0",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 18.sp
                             )
@@ -461,6 +463,8 @@ fun MainScreen(
                         danmuSources = danmuSources,
                         onStartDanmuProbe = viewModel::startDanmuProbe,
                         onCopyAllDanmuJson = { onCopyToClipboard("ysc_danmu_all", viewModel.getExportDanmuJson()) },
+                        onExportScanBackup = onRequestCreateScanBackupDocument,
+                        onImportScanBackupMerge = { onRequestOpenScanBackupFile(true) },
                         onCopyText = { txt -> onCopyToClipboard("ysc_copy", txt) }
                     )
 
@@ -635,6 +639,9 @@ fun MainScreen(
                         onRestoreHistory = viewModel::restoreHistory,
                         onDeleteHistory = viewModel::deleteHistory,
                         onClearAllHistory = viewModel::clearAllHistory,
+                        onExportScanBackup = onRequestCreateScanBackupDocument,
+                        onImportScanBackupMerge = { onRequestOpenScanBackupFile(true) },
+                        onImportScanBackupReplace = { onRequestOpenScanBackupFile(false) },
                         settings = settings,
                         telemetry = telemetry,
                         lanShareState = lanShareState,
@@ -732,11 +739,14 @@ fun MainScreen(
                 downloadProgressText = dlText,
                 onToggleFavorite = { viewModel.toggleNovelFavorite(nSession.book) },
                 onDownloadBook = { viewModel.startFullNovelDownload(nSession.book) },
-                onPrevChapter = { viewModel.switchNovelReaderChapter(nSession.currentChapter.index - 1) },
-                onNextChapter = { viewModel.switchNovelReaderChapter(nSession.currentChapter.index + 1) },
+                onPrevChapter = { viewModel.switchNovelReaderChapter(nSession.currentChapter.index - 1, openAtLastPage = false) },
+                onNextChapter = { viewModel.switchNovelReaderChapter(nSession.currentChapter.index + 1, openAtLastPage = false) },
+                onPrevChapterAtEnd = { viewModel.switchNovelReaderChapter(nSession.currentChapter.index - 1, openAtLastPage = true) },
+                onAppendNextChapterStream = viewModel::appendNextNovelChapterToStream,
+                onSyncStreamChapter = viewModel::syncVisibleNovelStreamChapter,
                 onPreloadNextChapter = viewModel::preloadNextNovelChapter,
                 onSaveExactProgress = viewModel::saveNovelExactProgress,
-                onSelectChapterIndex = viewModel::switchNovelReaderChapter,
+                onSelectChapterIndex = { idx -> viewModel.switchNovelReaderChapter(idx, openAtLastPage = false) },
                 onSwitchBookSource = viewModel::switchCurrentNovelBookSource,
                 onDismiss = viewModel::closeNovelReader
             )
