@@ -41,6 +41,10 @@ class LocalLanShareServer(
     private val playRedirectResolver: suspend (providerId: String, sourceId: String, epIndex: Int) -> String? = { _, _, _ -> null },
     private val comicYiciyuanProvider: () -> String = { "[]" },
     private val comicLegadoProvider: () -> String = { "[]" },
+    private val novelLegadoProvider: () -> String = { "[]" },
+    private val musicLxProvider: () -> String = { "[]" },
+    private val tingshuProvider: () -> String = { "[]" },
+    private val danmuJsonProvider: () -> String = { "[]" },
     private val onRequestServed: (totalCount: Int) -> Unit
 ) {
     private val running = AtomicBoolean(false)
@@ -235,15 +239,27 @@ class LocalLanShareServer(
                     path == "/comic_legado.json" ->
                         "application/json; charset=utf-8" to comicLegadoProvider().toByteArray(StandardCharsets.UTF_8)
 
+                    path == "/novel_legado.json" ->
+                        "application/json; charset=utf-8" to novelLegadoProvider().toByteArray(StandardCharsets.UTF_8)
+
+                    path == "/music_lx.json" ->
+                        "application/json; charset=utf-8" to musicLxProvider().toByteArray(StandardCharsets.UTF_8)
+
+                    path == "/tingshu.json" ->
+                        "application/json; charset=utf-8" to tingshuProvider().toByteArray(StandardCharsets.UTF_8)
+
+                    path == "/danmu.json" ->
+                        "application/json; charset=utf-8" to danmuJsonProvider().toByteArray(StandardCharsets.UTF_8)
+
                     else -> {
                         isSubscriptionHit = false
                         "text/html; charset=utf-8" to """
                             <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-                            <title>影视仓接口助手 V4.1 · 直连影视仓与局域网订阅中心</title>
-                            <style>body{font-family:sans-serif;padding:20px;background:#0f172a;color:#f8fafc}a{color:#38bdf8;display:block;margin:10px 0;font-size:15px}.hot{color:#4ade80;font-weight:bold}</style></head>
-                            <body><h3>影视仓接口助手 V4.1 · 服务已就绪 ($baseOrigin)</h3>
+                            <title>影视仓接口助手 V5.0 全能媒体工作站 · 局域网订阅中心</title>
+                            <style>body{font-family:sans-serif;padding:20px;background:#0f172a;color:#f8fafc}a{color:#38bdf8;display:block;margin:9px 0;font-size:15px}.hot{color:#4ade80;font-weight:bold}</style></head>
+                            <body><h3>影视仓接口助手 V5.0 · 全生态服务已就绪 ($baseOrigin)</h3>
                             <a class="hot" href="/ysc_duo.json">★ 0. 影视仓一键全聚合总多仓 (/ysc_duo.json)</a>
-                            <a class="hot" href="/ysc_direct.json">★ 1. 影视仓免插件漫短剧+直播直连单仓 (/ysc_direct.json)</a>
+                            <a class="hot" href="/ysc_direct.json">★ 1. 影视仓免插件漫短剧+爱看机器人+直播直连单仓 (/ysc_direct.json)</a>
                             <a href="/vod.json">2. 影视源多仓配置 (/vod.json)</a>
                             <a href="/vod.bcl">3. Biecuile 别催了导入包 (/vod.bcl)</a>
                             <a href="/localpack.zip">4. TVBox 完整离线本地包 (/localpack.zip)</a>
@@ -251,7 +267,11 @@ class LocalLanShareServer(
                             <a href="/live.txt">6. 优选防试音直播源 TXT (/live.txt)</a>
                             <a href="/duanju.json">7. 漫剧/短剧专线配置 (/duanju.json)</a>
                             <a href="/comic_yiciyuan.json">8. 异次元漫画可用图源 (/comic_yiciyuan.json)</a>
-                            <a href="/comic_legado.json">9. 开源阅读 Legado 漫画书源 (/comic_legado.json)</a>
+                            <a href="/comic_legado.json">9. 开源阅读 Legado 漫画源 (/comic_legado.json)</a>
+                            <a href="/novel_legado.json">10. 开源阅读 Legado 小说书源 (/novel_legado.json)</a>
+                            <a href="/music_lx.json">11. 洛雪 LX Music 优选音源索引 (/music_lx.json)</a>
+                            <a href="/tingshu.json">12. 开源阅读 & 我的听书优选源 (/tingshu.json)</a>
+                            <a href="/danmu.json">13. 悟道者优选弹幕库索引 (/danmu.json)</a>
                             </body></html>
                         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
                     }

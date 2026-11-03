@@ -5,35 +5,59 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ysc.helper.YscApplication
+import com.ysc.helper.audio.AudioMediaEngine
+import com.ysc.helper.audio.AudioSeedProvider
+import com.ysc.helper.comic.ComicReaderEngine
 import com.ysc.helper.data.local.ScanHistoryEntity
 import com.ysc.helper.duanju.ShortDramaEngine
 import com.ysc.helper.live.LivePlaylistParser
+import com.ysc.helper.model.AudioPlayableItem
+import com.ysc.helper.model.AudioPlaybackSession
+import com.ysc.helper.model.AudioSourceKind
+import com.ysc.helper.model.AudioSourceSnapshot
 import com.ysc.helper.model.BiecuileExporter
+import com.ysc.helper.model.ComicBookItem
+import com.ysc.helper.model.ComicChapterItem
+import com.ysc.helper.model.ComicReaderSession
 import com.ysc.helper.model.ComicScanSnapshot
-import com.ysc.helper.model.ComicSourceItem
 import com.ysc.helper.model.ComicSourceOrigin
+import com.ysc.helper.model.DanmuSourceItem
 import com.ysc.helper.model.DramaEpisode
 import com.ysc.helper.model.DramaHubState
 import com.ysc.helper.model.DramaItem
 import com.ysc.helper.model.DramaPlaybackSession
 import com.ysc.helper.model.ExportedUrlEntry
 import com.ysc.helper.model.ExportedUrlsConfig
+import com.ysc.helper.model.FavoriteCategory
 import com.ysc.helper.model.FilterState
+import com.ysc.helper.model.GlobalFavoriteItem
+import com.ysc.helper.model.GlobalFavoritesStatistics
 import com.ysc.helper.model.LanShareState
 import com.ysc.helper.model.LiveChannelGroup
 import com.ysc.helper.model.LiveChannelItem
 import com.ysc.helper.model.LiveScanSnapshot
 import com.ysc.helper.model.LocalPackProgress
+import com.ysc.helper.model.MeSubTab
+import com.ysc.helper.model.NovelBookItem
+import com.ysc.helper.model.NovelChapterItem
+import com.ysc.helper.model.NovelDownloadProgress
+import com.ysc.helper.model.NovelReaderSession
+import com.ysc.helper.model.NovelScanSnapshot
+import com.ysc.helper.model.OfflineNovelRecord
 import com.ysc.helper.model.ProbeSettings
+import com.ysc.helper.model.ReadHubSubTab
 import com.ysc.helper.model.RepoKind
 import com.ysc.helper.model.RepoNode
 import com.ysc.helper.model.RepoTreeSorter
+import com.ysc.helper.model.RuntimeLogEntry
 import com.ysc.helper.model.ScanProgress
 import com.ysc.helper.model.ScanStage
 import com.ysc.helper.model.ScanStatistics
 import com.ysc.helper.model.SeedLine
+import com.ysc.helper.model.SourceHubSubTab
 import com.ysc.helper.model.SpeedGrade
 import com.ysc.helper.model.ThreadPoolTelemetry
+import com.ysc.helper.model.WatchListenSubTab
 import com.ysc.helper.network.LocalLanShareServer
 import com.ysc.helper.network.NetworkCapabilityDetector
 import com.ysc.helper.parser.TvBoxPayloadParser
@@ -57,15 +81,22 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * V5.0 全能媒体工作站 4 栏「源用分离」主导航
+ */
 enum class AppTab(val title: String) {
-    TASK("任务"),
-    VOD_RESULT("影视源"),
-    LIVE("直播源"),
-    DRAMA("漫短剧"),
-    COMIC("漫画源"),
-    HISTORY("历史")
+    SOURCE_HUB("源中心"),
+    WATCH_LISTEN("视听厅"),
+    READ_HUB("书漫阁"),
+    FAVORITES_ME("收藏与我的")
 }
 
 data class FilteredTreeData(
@@ -75,12 +106,6 @@ data class FilteredTreeData(
     val expandableMultiIds: Set<String> = emptySet()
 )
 
-/**
- * 影视源多仓树纯函数筛选与扁平化引擎：
- * - 统一管理筛选条件（仅看可用、单线路、多仓、极速、关键词）；
- * - 严格以用户控制的 expandedIds 作为唯一展开状态数据源，彻底杜绝筛选态锁死导致无法收起/展开的问题；
- * - 当多仓节点自身命中（如筛选「多仓」或搜索多仓名）时，完整保留其符合可用性/测速条件的子线路，确保随时可展开查看。
- */
 object VodTreeFilter {
 
     fun computeFilteredTree(roots: List<RepoNode>, filter: FilterState): FilteredTreeData {
@@ -163,7 +188,6 @@ object VodTreeFilter {
                     node.copy(children = filteredKids)
                 }
                 selfOk && node.kind.isMulti && node.children.isNotEmpty() -> {
-                    // 多仓自身命中（例如切换「多仓」标签或搜索多仓名称）：保留符合可用性/测速的子仓以供手动展开和收起
                     val subKids = node.children.mapNotNull(::filterPreservedSubtree)
                     node.copy(children = subKids)
                 }
@@ -205,15 +229,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val liveProbeEngine = yscApp.liveProbeEngine
     private val localPackager = yscApp.localPackager
     private val comicEngine = yscApp.comicEngine
+    private val comicReaderEngine = yscApp.comicReaderEngine
+    private val novelEngine = yscApp.novelEngine
+    private val audioMediaEngine = yscApp.audioMediaEngine
     private val shortDramaEngine = yscApp.shortDramaEngine
     private val dramaLibraryStore = yscApp.dramaLibraryStore
+    private val unifiedFavoritesStore = yscApp.unifiedFavoritesStore
     private val threadPoolManager = yscApp.threadPoolManager
     private val httpClient = yscApp.probeHttpClient
 
-    private val _activeTab = MutableStateFlow(AppTab.TASK)
+    private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
+    private val logSeq = AtomicLong(1L)
+
+    // ==================== 4 栏主导航与二级分段状态 ====================
+    private val _activeTab = MutableStateFlow(AppTab.SOURCE_HUB)
     val activeTab: StateFlow<AppTab> = _activeTab.asStateFlow()
 
-    // ==================== 影视源（VOD）任务与状态 ====================
+    private val _sourceHubSubTab = MutableStateFlow(SourceHubSubTab.VOD)
+    val sourceHubSubTab: StateFlow<SourceHubSubTab> = _sourceHubSubTab.asStateFlow()
+
+    private val _watchListenSubTab = MutableStateFlow(WatchListenSubTab.DRAMA_VOD)
+    val watchListenSubTab: StateFlow<WatchListenSubTab> = _watchListenSubTab.asStateFlow()
+
+    private val _readHubSubTab = MutableStateFlow(ReadHubSubTab.COMIC_READER)
+    val readHubSubTab: StateFlow<ReadHubSubTab> = _readHubSubTab.asStateFlow()
+
+    private val _meSubTab = MutableStateFlow(MeSubTab.GLOBAL_FAVORITES)
+    val meSubTab: StateFlow<MeSubTab> = _meSubTab.asStateFlow()
+
+    // ==================== 1A. 源中心：影视源（含迁入的全网扫描控制台） ====================
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
@@ -241,7 +285,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _expandedNodeIds = MutableStateFlow<Set<String>>(emptySet())
     val expandedNodeIds: StateFlow<Set<String>> = _expandedNodeIds.asStateFlow()
 
-    // ==================== 直播源（IPTV V3.0）任务与状态 ====================
+    private val _localPackProgress = MutableStateFlow(LocalPackProgress())
+    val localPackProgress: StateFlow<LocalPackProgress> = _localPackProgress.asStateFlow()
+
+    @Volatile
+    private var cachedLocalPackZipBytes: ByteArray? = null
+
+    // ==================== 1B. 源中心：直播源 ====================
     private val _isLiveRunning = MutableStateFlow(false)
     val isLiveRunning: StateFlow<Boolean> = _isLiveRunning.asStateFlow()
 
@@ -269,13 +319,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _playingLiveItem = MutableStateFlow<LiveChannelItem?>(null)
     val playingLiveItem: StateFlow<LiveChannelItem?> = _playingLiveItem.asStateFlow()
 
-    // ==================== V4.0 新增：离线本地包 / 漫画源 / 漫短剧源 状态 ====================
-    private val _localPackProgress = MutableStateFlow(LocalPackProgress())
-    val localPackProgress: StateFlow<LocalPackProgress> = _localPackProgress.asStateFlow()
-
-    @Volatile
-    private var cachedLocalPackZipBytes: ByteArray? = null
-
+    // ==================== 1C. 源中心：漫画源 ====================
     private val _isComicRunning = MutableStateFlow(false)
     val isComicRunning: StateFlow<Boolean> = _isComicRunning.asStateFlow()
 
@@ -294,6 +338,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _comicOnlyAvailable = MutableStateFlow(true)
     val comicOnlyAvailable: StateFlow<Boolean> = _comicOnlyAvailable.asStateFlow()
 
+    // ==================== 1D. 源中心：小说源（独立抓取 + 独立统计） ====================
+    private val _isNovelSourceRunning = MutableStateFlow(false)
+    val isNovelSourceRunning: StateFlow<Boolean> = _isNovelSourceRunning.asStateFlow()
+
+    private val _novelSourceProgress = MutableStateFlow(ScanProgress())
+    val novelSourceProgress: StateFlow<ScanProgress> = _novelSourceProgress.asStateFlow()
+
+    private val _novelScanSnapshot = MutableStateFlow<NovelScanSnapshot?>(null)
+    val novelScanSnapshot: StateFlow<NovelScanSnapshot?> = _novelScanSnapshot.asStateFlow()
+
+    private val _novelSourceKeyword = MutableStateFlow("")
+    val novelSourceKeyword: StateFlow<String> = _novelSourceKeyword.asStateFlow()
+
+    private val _novelSourceOnlyAvailable = MutableStateFlow(true)
+    val novelSourceOnlyAvailable: StateFlow<Boolean> = _novelSourceOnlyAvailable.asStateFlow()
+
+    // ==================== 1E. 源中心：音乐源 & 听书源（双独立抓取 + 双独立统计） ====================
+    private val _isMusicSourceRunning = MutableStateFlow(false)
+    val isMusicSourceRunning: StateFlow<Boolean> = _isMusicSourceRunning.asStateFlow()
+
+    private val _musicSourceProgress = MutableStateFlow(ScanProgress())
+    val musicSourceProgress: StateFlow<ScanProgress> = _musicSourceProgress.asStateFlow()
+
+    private val _musicSourceSnapshot = MutableStateFlow<AudioSourceSnapshot?>(null)
+    val musicSourceSnapshot: StateFlow<AudioSourceSnapshot?> = _musicSourceSnapshot.asStateFlow()
+
+    private val _isAudiobookSourceRunning = MutableStateFlow(false)
+    val isAudiobookSourceRunning: StateFlow<Boolean> = _isAudiobookSourceRunning.asStateFlow()
+
+    private val _audiobookSourceProgress = MutableStateFlow(ScanProgress())
+    val audiobookSourceProgress: StateFlow<ScanProgress> = _audiobookSourceProgress.asStateFlow()
+
+    private val _audiobookSourceSnapshot = MutableStateFlow<AudioSourceSnapshot?>(null)
+    val audiobookSourceSnapshot: StateFlow<AudioSourceSnapshot?> = _audiobookSourceSnapshot.asStateFlow()
+
+    // ==================== 1F. 源中心：悟道者 12 路弹幕库独立测速 ====================
+    private val _isDanmuProbing = MutableStateFlow(false)
+    val isDanmuProbing: StateFlow<Boolean> = _isDanmuProbing.asStateFlow()
+
+    private val _danmuSources = MutableStateFlow<List<DanmuSourceItem>>(AudioSeedProvider.DEFAULT_WUDAOZHE_DANMU_APIS)
+    val danmuSources: StateFlow<List<DanmuSourceItem>> = _danmuSources.asStateFlow()
+
+    // ==================== 2A. 视听厅：10 引擎漫短剧 + 爱看机器人 ====================
     private val _dramaHubState = MutableStateFlow(
         DramaHubState(
             favorites = dramaLibraryStore.getFavorites(),
@@ -305,19 +392,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _dramaPlayerSession = MutableStateFlow<DramaPlaybackSession?>(null)
     val dramaPlayerSession: StateFlow<DramaPlaybackSession?> = _dramaPlayerSession.asStateFlow()
 
-    /** 预解析缓存下一集直链，实现单剧连播切换 0 延迟 */
-    private val prewarmedDramaStreams = java.util.concurrent.ConcurrentHashMap<String, DramaEpisode>()
+    private val prewarmedDramaStreams = ConcurrentHashMap<String, DramaEpisode>()
     private var dramaSwitchJob: Job? = null
-
-    private var activeComicJob: Job? = null
     private var dramaInitialized = false
 
+    // ==================== 2B. 视听厅：在线听书 & 在线音乐试听 ====================
+    private val _audiobookCategory = MutableStateFlow(AudioMediaEngine.AUDIOBOOK_CATEGORIES.first().first)
+    val audiobookCategory: StateFlow<String> = _audiobookCategory.asStateFlow()
+
+    private val _audiobookKeyword = MutableStateFlow("")
+    val audiobookKeyword: StateFlow<String> = _audiobookKeyword.asStateFlow()
+
+    private val _audiobookItems = MutableStateFlow<List<AudioPlayableItem>>(emptyList())
+    val audiobookItems: StateFlow<List<AudioPlayableItem>> = _audiobookItems.asStateFlow()
+
+    private val _loadingAudiobooks = MutableStateFlow(false)
+    val loadingAudiobooks: StateFlow<Boolean> = _loadingAudiobooks.asStateFlow()
+
+    private val _selectedAudioAlbum = MutableStateFlow<AudioPlayableItem?>(null)
+    val selectedAudioAlbum: StateFlow<AudioPlayableItem?> = _selectedAudioAlbum.asStateFlow()
+
+    private val _audioAlbumTracks = MutableStateFlow<List<AudioPlayableItem>>(emptyList())
+    val audioAlbumTracks: StateFlow<List<AudioPlayableItem>> = _audioAlbumTracks.asStateFlow()
+
+    private val _loadingAlbumTracks = MutableStateFlow(false)
+    val loadingAlbumTracks: StateFlow<Boolean> = _loadingAlbumTracks.asStateFlow()
+
+    private val _musicCategory = MutableStateFlow(AudioMediaEngine.MUSIC_CATEGORIES.first())
+    val musicCategory: StateFlow<String> = _musicCategory.asStateFlow()
+
+    private val _musicKeyword = MutableStateFlow("")
+    val musicKeyword: StateFlow<String> = _musicKeyword.asStateFlow()
+
+    private val _musicItems = MutableStateFlow<List<AudioPlayableItem>>(emptyList())
+    val musicItems: StateFlow<List<AudioPlayableItem>> = _musicItems.asStateFlow()
+
+    private val _loadingMusic = MutableStateFlow(false)
+    val loadingMusic: StateFlow<Boolean> = _loadingMusic.asStateFlow()
+
+    private val _audioPlaybackSession = MutableStateFlow<AudioPlaybackSession?>(null)
+    val audioPlaybackSession: StateFlow<AudioPlaybackSession?> = _audioPlaybackSession.asStateFlow()
+
+    private var audiobookInitialized = false
+    private var musicInitialized = false
+
+    // ==================== 3A. 书漫阁：内置漫画搜索、目录与条漫阅读器 ====================
+    private val _comicBooks = MutableStateFlow<List<ComicBookItem>>(emptyList())
+    val comicBooks: StateFlow<List<ComicBookItem>> = _comicBooks.asStateFlow()
+
+    private val _comicReaderCategory = MutableStateFlow(ComicReaderEngine.CAT_HOT)
+    val comicReaderCategory: StateFlow<String> = _comicReaderCategory.asStateFlow()
+
+    private val _comicReaderProvider = MutableStateFlow("all")
+    val comicReaderProvider: StateFlow<String> = _comicReaderProvider.asStateFlow()
+
+    private val _comicReaderKeyword = MutableStateFlow("")
+    val comicReaderKeyword: StateFlow<String> = _comicReaderKeyword.asStateFlow()
+
+    private val _loadingComicCatalog = MutableStateFlow(false)
+    val loadingComicCatalog: StateFlow<Boolean> = _loadingComicCatalog.asStateFlow()
+
+    private val _selectedComicForToc = MutableStateFlow<ComicBookItem?>(null)
+    val selectedComicForToc: StateFlow<ComicBookItem?> = _selectedComicForToc.asStateFlow()
+
+    private val _comicChapters = MutableStateFlow<List<ComicChapterItem>>(emptyList())
+    val comicChapters: StateFlow<List<ComicChapterItem>> = _comicChapters.asStateFlow()
+
+    private val _loadingComicToc = MutableStateFlow(false)
+    val loadingComicToc: StateFlow<Boolean> = _loadingComicToc.asStateFlow()
+
+    private val _comicReaderSession = MutableStateFlow<ComicReaderSession?>(null)
+    val comicReaderSession: StateFlow<ComicReaderSession?> = _comicReaderSession.asStateFlow()
+
+    private var comicReaderInitialized = false
+
+    // ==================== 3B. 书漫阁：内置小说搜索、阅读器与整本 TXT 下载 ====================
+    private val _novelBooks = MutableStateFlow<List<NovelBookItem>>(emptyList())
+    val novelBooks: StateFlow<List<NovelBookItem>> = _novelBooks.asStateFlow()
+
+    private val _novelCategory = MutableStateFlow("玄幻修仙")
+    val novelCategory: StateFlow<String> = _novelCategory.asStateFlow()
+
+    private val _novelProviderFilter = MutableStateFlow("all")
+    val novelProviderFilter: StateFlow<String> = _novelProviderFilter.asStateFlow()
+
+    private val _novelSearchKeyword = MutableStateFlow("")
+    val novelSearchKeyword: StateFlow<String> = _novelSearchKeyword.asStateFlow()
+
+    private val _loadingNovelCatalog = MutableStateFlow(false)
+    val loadingNovelCatalog: StateFlow<Boolean> = _loadingNovelCatalog.asStateFlow()
+
+    private val _selectedNovelForToc = MutableStateFlow<NovelBookItem?>(null)
+    val selectedNovelForToc: StateFlow<NovelBookItem?> = _selectedNovelForToc.asStateFlow()
+
+    private val _novelChapters = MutableStateFlow<List<NovelChapterItem>>(emptyList())
+    val novelChapters: StateFlow<List<NovelChapterItem>> = _novelChapters.asStateFlow()
+
+    private val _loadingNovelToc = MutableStateFlow(false)
+    val loadingNovelToc: StateFlow<Boolean> = _loadingNovelToc.asStateFlow()
+
+    private val _novelReaderSession = MutableStateFlow<NovelReaderSession?>(null)
+    val novelReaderSession: StateFlow<NovelReaderSession?> = _novelReaderSession.asStateFlow()
+
+    private val _novelDownloadProgress = MutableStateFlow(NovelDownloadProgress())
+    val novelDownloadProgress: StateFlow<NovelDownloadProgress> = _novelDownloadProgress.asStateFlow()
+
+    private val _offlineNovels = MutableStateFlow<List<OfflineNovelRecord>>(novelEngine.getOfflineNovels())
+    val offlineNovels: StateFlow<List<OfflineNovelRecord>> = _offlineNovels.asStateFlow()
+
+    @Volatile
+    private var pendingTxtExportBookId: String? = null
+    private var novelInitialized = false
+    private var activeNovelDownloadJob: Job? = null
+
+    // ==================== 4. 收藏与我的：整体收藏统计 + 运行日志 ====================
+    private val _globalFavorites = MutableStateFlow<List<GlobalFavoriteItem>>(unifiedFavoritesStore.getAllFavorites())
+    val globalFavorites: StateFlow<List<GlobalFavoriteItem>> = _globalFavorites.asStateFlow()
+
+    private val _globalFavoritesStats = MutableStateFlow(unifiedFavoritesStore.computeStatistics())
+    val globalFavoritesStats: StateFlow<GlobalFavoritesStatistics> = _globalFavoritesStats.asStateFlow()
+
+    private val _favoritesCategoryFilter = MutableStateFlow<FavoriteCategory?>(null)
+    val favoritesCategoryFilter: StateFlow<FavoriteCategory?> = _favoritesCategoryFilter.asStateFlow()
+
+    private val _favoritesKeyword = MutableStateFlow("")
+    val favoritesKeyword: StateFlow<String> = _favoritesKeyword.asStateFlow()
+
+    private val _runtimeLogs = MutableStateFlow<List<RuntimeLogEntry>>(emptyList())
+    val runtimeLogs: StateFlow<List<RuntimeLogEntry>> = _runtimeLogs.asStateFlow()
+
+    // ==================== 网关与基础持久化流 ====================
     private val _lanShareState = MutableStateFlow(LanShareState())
     val lanShareState: StateFlow<LanShareState> = _lanShareState.asStateFlow()
 
     private var lanShareServer: LocalLanShareServer? = null
 
-    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val snackbarEvents = _snackbarEvents.asSharedFlow()
 
     val settings: StateFlow<ProbeSettings> = repository.settingsFlow.stateIn(
@@ -353,9 +563,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeScanJob: Job? = null
     private var activeLiveJob: Job? = null
+    private var activeComicJob: Job? = null
+    private var activeNovelSourceJob: Job? = null
+    private var activeMusicSourceJob: Job? = null
+    private var activeAudiobookSourceJob: Job? = null
     private var telemetryJob: Job? = null
 
     init {
+        appendLog("系统", "影视仓接口助手 V5.0 全能媒体工作站已启动")
         viewModelScope.launch {
             _batchInputText.value = repository.batchInputTextFlow.first()
 
@@ -365,6 +580,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _roots.value = RepoTreeSorter.orderTree(snap.roots)
                 _exportedConfig.value = snap.exportedConfig
                 _statistics.value = snap.statistics
+                appendLog("影视源", "自动恢复上次影视源快照（可用 ${snap.statistics.exportableUniqueCount} 仓）")
             }
 
             val restoredLive = repository.loadLatestLiveSnapshot()
@@ -372,28 +588,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val (_, liveSnap) = restoredLive
                 _liveSnapshot.value = liveSnap
                 _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                appendLog("直播源", "自动恢复上次直播源快照（可用 ${liveSnap.availableCount} 台）")
             }
 
+            refreshGlobalFavoritesState()
             refreshTelemetryOnce()
         }
     }
 
+    // ==================== 导航切换与按需懒加载 ====================
     fun selectTab(tab: AppTab) {
         _activeTab.value = tab
-        if (tab == AppTab.DRAMA && !dramaInitialized) {
-            dramaInitialized = true
-            refreshDramaHubAndProbes()
+        when (tab) {
+            AppTab.WATCH_LISTEN -> ensureWatchListenLoaded(_watchListenSubTab.value)
+            AppTab.READ_HUB -> ensureReadHubLoaded(_readHubSubTab.value)
+            AppTab.FAVORITES_ME -> {
+                refreshGlobalFavoritesState()
+                _offlineNovels.value = novelEngine.getOfflineNovels()
+            }
+            AppTab.SOURCE_HUB -> Unit
         }
     }
 
+    fun selectSourceHubSubTab(subTab: SourceHubSubTab) {
+        _sourceHubSubTab.value = subTab
+    }
+
+    fun selectWatchListenSubTab(subTab: WatchListenSubTab) {
+        _watchListenSubTab.value = subTab
+        ensureWatchListenLoaded(subTab)
+    }
+
+    fun selectReadHubSubTab(subTab: ReadHubSubTab) {
+        _readHubSubTab.value = subTab
+        ensureReadHubLoaded(subTab)
+    }
+
+    fun selectMeSubTab(subTab: MeSubTab) {
+        _meSubTab.value = subTab
+        if (subTab == MeSubTab.OFFLINE_SHELF) {
+            _offlineNovels.value = novelEngine.getOfflineNovels()
+        }
+    }
+
+    private fun ensureWatchListenLoaded(subTab: WatchListenSubTab) {
+        when (subTab) {
+            WatchListenSubTab.DRAMA_VOD -> {
+                if (!dramaInitialized) {
+                    dramaInitialized = true
+                    refreshDramaHubAndProbes()
+                }
+            }
+            WatchListenSubTab.AUDIOBOOK -> {
+                if (!audiobookInitialized) {
+                    audiobookInitialized = true
+                    loadAudiobookCategory(_audiobookCategory.value)
+                }
+            }
+            WatchListenSubTab.MUSIC -> {
+                if (!musicInitialized) {
+                    musicInitialized = true
+                    loadMusicCategory(_musicCategory.value)
+                }
+            }
+        }
+    }
+
+    private fun ensureReadHubLoaded(subTab: ReadHubSubTab) {
+        when (subTab) {
+            ReadHubSubTab.COMIC_READER -> {
+                if (!comicReaderInitialized) {
+                    comicReaderInitialized = true
+                    selectComicReaderCategory(_comicReaderCategory.value)
+                }
+            }
+            ReadHubSubTab.NOVEL_READER -> {
+                if (!novelInitialized) {
+                    novelInitialized = true
+                    selectNovelCategory(_novelCategory.value)
+                }
+            }
+        }
+    }
+
+    // ==================== 影视源（含迁入的全网扫描控制台） ====================
     fun updateBatchInputText(text: String) {
         _batchInputText.value = text
-        viewModelScope.launch {
-            repository.saveBatchInputText(text)
-        }
+        viewModelScope.launch { repository.saveBatchInputText(text) }
     }
 
-    // ==================== 影视源筛选与树交互 ====================
     fun updateKeyword(keyword: String) {
         val nextFilter = _filterState.value.copy(keyword = keyword)
         _filterState.value = nextFilter
@@ -401,7 +684,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) {
             _expandedNodeIds.value = emptySet()
         } else {
-            // 仅在输入搜索词瞬间一次性展开命中子节点的父级多仓；后续用户可自由点击卡片或「全部收起/展开」
             viewModelScope.launch(threadPoolManager.cpuParseDispatcher) {
                 val computed = VodTreeFilter.computeFilteredTree(_roots.value, nextFilter)
                 _expandedNodeIds.value = computed.keywordMatchedMultiIds
@@ -434,9 +716,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val allMultiIds = LinkedHashSet<String>()
         fun collect(node: RepoNode) {
             if (node.kind.isMulti) {
-                if (node.children.isNotEmpty()) {
-                    allMultiIds.add(node.id)
-                }
+                if (node.children.isNotEmpty()) allMultiIds.add(node.id)
                 node.children.forEach(::collect)
             }
         }
@@ -452,6 +732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.updateSettings(newSettings)
             refreshTelemetryOnce()
         }
+        appendLog("并发设置", "线程上限更新为 ${newSettings.maxConcurrency}，仅HTTPS=${newSettings.httpsOnly}")
     }
 
     fun addCustomSeedLine(name: String, rawUrl: String, probeImmediately: Boolean) {
@@ -463,7 +744,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val seed = SeedLine(name = name.trim(), url = rawUrl.trim(), isCustom = true)
         viewModelScope.launch {
             repository.addCustomSeed(seed)
-            emitToast("已添加自定义线路")
+            emitToast("已添加自定义影视线路")
             if (probeImmediately) {
                 runVodPipeline(
                     seeds = listOf(seed) + customSeeds.value,
@@ -481,9 +762,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * V3.0 全网扫描验证（合并内置种子 + 聚合网页爬取 + 批量粘贴框地址 + 自定义源）
-     */
     fun startFullScan() {
         val batchSeeds = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
         runVodPipeline(
@@ -493,15 +771,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /**
-     * V3.0「⚡ 仅验证输入」（对应原版 startGivenScan / scanGiven）：
-     * 仅对多行粘贴框及自定义列表中的地址进行快速多线程验证与递归多仓展开，不抓全网页面。
-     */
     fun startGivenInputScan() {
         val batchSeeds = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
         val combined = batchSeeds + customSeeds.value
         if (combined.isEmpty()) {
-            emitToast("请先粘贴至少一条接口地址（一行一个）")
+            emitToast("请先在输入框粘贴至少一条接口地址（一行一个）")
             return
         }
         runVodPipeline(
@@ -516,16 +790,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         includeBuiltIn: Boolean,
         scrapeWeb: Boolean
     ) {
-        if (_isRunning.value || _isLiveRunning.value) {
-            emitToast("当前已有检测任务正在运行")
+        if (_isRunning.value) {
+            emitToast("影视源扫描正在进行中")
             return
         }
 
         val currentSettings = settings.value
         yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
         _isRunning.value = true
-        _activeTab.value = AppTab.TASK
+        _activeTab.value = AppTab.SOURCE_HUB
+        _sourceHubSubTab.value = SourceHubSubTab.VOD
         startTelemetryTicker()
+        appendLog("影视源", if (includeBuiltIn) "启动全网影视源并发扫描（含悟道者多仓矩阵）" else "启动自定义输入线路验证")
 
         activeScanJob = viewModelScope.launch {
             try {
@@ -534,42 +810,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     includeBuiltInSeeds = includeBuiltIn,
                     scrapeAggregators = scrapeWeb,
                     settings = currentSettings,
-                    onProgress = { prog ->
-                        _progress.value = prog
-                    }
+                    onProgress = { prog -> _progress.value = prog }
                 )
 
                 if (output.roots.isNotEmpty()) {
                     _roots.value = output.roots
                     _exportedConfig.value = output.exportedConfig
                     _statistics.value = output.statistics
-                    // V3.0 特性：每次扫描完成后自动默认切回「可用」筛选，默认折叠多仓（支持点击或全部展开/收起）
                     _expandedNodeIds.value = emptySet()
                     _filterState.value = FilterState(availableOnly = true)
                     repository.saveScanOutput(output)
-                    _activeTab.value = AppTab.VOD_RESULT
                 }
 
-                if (output.cancelled) {
-                    emitToast(
-                        if (output.roots.isNotEmpty()) {
-                            "已停止，保留已完成结果（可用 ${output.statistics.availableTotal} 条）"
-                        } else {
-                            "已停止本次扫描"
-                        }
-                    )
-                } else {
-                    emitToast(
-                        "验证完成：扫描 ${output.statistics.totalNodesScanned} 节点，" +
-                            "导出 ${output.statistics.exportableUniqueCount} 条极速可用源"
-                    )
-                }
+                val summary = "扫描 ${output.statistics.totalNodesScanned} 节点，导出 ${output.statistics.exportableUniqueCount} 条极速单仓"
+                appendLog("影视源", if (output.cancelled) "扫描手动停止：$summary" else "扫描完成：$summary")
+                emitToast(if (output.cancelled) "已停止，保留已完成结果" else "影视源验证完成：$summary")
             } catch (_: CancellationException) {
                 httpClient.cancelAllCalls()
                 _progress.value = _progress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
-                emitToast("已停止本次扫描")
+                emitToast("已停止影视源扫描")
             } catch (e: Exception) {
                 _progress.value = _progress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
+                appendLog("影视源", "扫描异常：${e.message}", isError = true)
                 emitToast("执行出错：${e.message ?: e.javaClass.simpleName}")
             } finally {
                 _isRunning.value = false
@@ -585,21 +847,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeScanJob?.cancel()
     }
 
-    // ==================== V3.0 直播源（IPTV）抓取、优选与导出 ====================
+    // ==================== 直播源独立抓取与导出 ====================
     fun startLiveScan() {
-        if (_isLiveRunning.value || _isRunning.value) {
-            emitToast("当前已有检测任务正在运行")
+        if (_isLiveRunning.value) {
+            emitToast("直播源抓取正在进行中")
             return
         }
-
         val currentSettings = settings.value
         yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
         _isLiveRunning.value = true
         startTelemetryTicker()
+        appendLog("直播源", "启动直播源与防试音并发检测（含悟道者海量直播接口）")
 
         activeLiveJob = viewModelScope.launch {
             try {
-                // 合并用户输入框中的 m3u/txt 链接 + 影视仓扫描发现的 lives 链接
                 val batchUrls = TvBoxPayloadParser.parseBatchInputLines(_batchInputText.value)
                     .map { it.url }
                     .filter { u ->
@@ -612,9 +873,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val snapshot = liveProbeEngine.executeLiveScan(
                     extraPlaylistUrls = extraPlaylists,
                     settings = currentSettings,
-                    onProgress = { prog ->
-                        _liveProgress.value = prog
-                    },
+                    onProgress = { prog -> _liveProgress.value = prog },
                     onIncrementalSnapshot = { interim ->
                         _liveSnapshot.value = interim
                         if (_expandedLiveGroups.value.isEmpty() && interim.groups.isNotEmpty()) {
@@ -632,19 +891,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _bestActiveGroups.value = emptySet()
                     repository.saveLiveSnapshot(snapshot, cancelled = snapshot.incompleteCount > 0)
                 }
-
-                if (snapshot.incompleteCount > 0) {
-                    emitToast("已停止抓取，已保留 ${snapshot.availableCount} 个可用直播频道")
-                } else {
-                    emitToast("极速完成 (${snapshot.durationMs / 1000}s)：可用 ${snapshot.availableCount} 路（央视 ${snapshot.cctvAvailableCount} 路）")
-                }
+                appendLog("直播源", "检测完成：可用 ${snapshot.availableCount} 路（央视 ${snapshot.cctvAvailableCount} 路）")
+                emitToast("直播源检测完成：可用 ${snapshot.availableCount} 路（央视 ${snapshot.cctvAvailableCount} 路）")
             } catch (_: CancellationException) {
-                httpClient.cancelAllCalls()
-                _liveProgress.value = _liveProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止抓取")
+                _liveProgress.value = _liveProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
                 emitToast("已停止直播源抓取")
             } catch (e: Exception) {
                 _liveProgress.value = _liveProgress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
-                emitToast("直播源抓取出错：${e.message ?: e.javaClass.simpleName}")
+                appendLog("直播源", "异常：${e.message}", isError = true)
+                emitToast("直播源抓取出错：${e.message}")
             } finally {
                 _isLiveRunning.value = false
                 stopTelemetryTickerIfIdle()
@@ -655,18 +910,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelLiveScan() {
         if (!_isLiveRunning.value) return
-        httpClient.cancelAllCalls()
         activeLiveJob?.cancel()
     }
 
-    fun updateLiveKeyword(q: String) {
-        _liveKeyword.value = q
-    }
-
-    fun toggleLiveOnlyAvailable() {
-        _liveOnlyAvailable.value = !_liveOnlyAvailable.value
-    }
-
+    fun updateLiveKeyword(q: String) { _liveKeyword.value = q }
+    fun toggleLiveOnlyAvailable() { _liveOnlyAvailable.value = !_liveOnlyAvailable.value }
     fun toggleLiveGroupExpanded(groupName: String) {
         val cur = _expandedLiveGroups.value
         _expandedLiveGroups.value = if (groupName in cur) cur - groupName else cur + groupName
@@ -674,17 +922,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun expandOrCollapseAllLiveGroups(expand: Boolean) {
         val snap = _liveSnapshot.value ?: return
-        _expandedLiveGroups.value = if (expand) {
-            snap.groups.mapTo(LinkedHashSet()) { it.name }
-        } else {
-            emptySet()
-        }
+        _expandedLiveGroups.value = if (expand) snap.groups.mapTo(LinkedHashSet()) { it.name } else emptySet()
     }
 
     fun toggleLiveChannelSelected(groupName: String, url: String) {
         val cur = _selectedLiveUrls.value
         _selectedLiveUrls.value = if (url in cur) cur - url else cur + url
-        // V3.0 交互细节：手动勾选/取消单条频道时，清除该分组「选择最优」高亮态
         if (groupName in _bestActiveGroups.value) {
             _bestActiveGroups.value = _bestActiveGroups.value - groupName
         }
@@ -694,7 +937,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val groupUrls = group.items.filter { it.url.isNotBlank() }.mapTo(HashSet()) { it.url }
         val cur = _selectedLiveUrls.value
         _selectedLiveUrls.value = if (selectAll) {
-            // 全选时优先全选所有可用源（若该组无可用源则全选全部）
             val okUrls = group.items.filter { it.ok && it.url.isNotBlank() }.mapTo(LinkedHashSet()) { it.url }
             cur + (if (okUrls.isNotEmpty()) okUrls else groupUrls)
         } else {
@@ -705,20 +947,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * V3.0 标志性功能：「选择最优」(toggleBest)
-     * 同一标准频道名称（如 CCTV-1）仅勾选 1 条码率最高、延迟最低的可用源；再次点击则取消该组勾选。
-     */
     fun toggleLiveGroupSelectBest(group: LiveChannelGroup) {
         val groupUrls = group.items.mapTo(HashSet()) { it.url }
-        val wasBestActive = group.name in _bestActiveGroups.value
-
-        if (wasBestActive) {
+        if (group.name in _bestActiveGroups.value) {
             _selectedLiveUrls.value = _selectedLiveUrls.value - groupUrls
             _bestActiveGroups.value = _bestActiveGroups.value - group.name
             return
         }
-
         val optimalUrls = LivePlaylistParser.selectOptimalUrlsForGroup(group)
         if (optimalUrls.isEmpty()) {
             emitToast("「${group.name}」暂无可用频道可供优选")
@@ -726,7 +961,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _selectedLiveUrls.value = (_selectedLiveUrls.value - groupUrls) + optimalUrls
         _bestActiveGroups.value = _bestActiveGroups.value + group.name
-        emitToast("已为「${group.name}」智能精选 ${optimalUrls.size} 个最优不重名频道")
+        emitToast("已为「${group.name}」精选 ${optimalUrls.size} 个最优频道")
     }
 
     fun selectBestAllLiveGroups() {
@@ -770,275 +1005,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitToast("请先勾选要导出的直播频道")
             return
         }
-        val count = _selectedLiveUrls.value.size
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(m3u.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开 M3U 输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) {
-                    emitToast("M3U 导出成功（共 $count 条直播源）")
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    emitToast("导出失败：${err.message}")
-                }
-            }
-        }
+        writeStringToUri(targetUri, m3u, "M3U 导出成功（共 ${_selectedLiveUrls.value.size} 条直播源）")
     }
 
-    // ==================== V3.0 双类型统一历史归档管理 ====================
-    fun restoreHistory(entity: ScanHistoryEntity) {
-        viewModelScope.launch {
-            if (entity.recordType == ScanHistoryEntity.TYPE_LIVE) {
-                val pair = repository.loadLiveSnapshotById(entity.id)
-                if (pair == null) {
-                    emitToast("直播源快照文件不存在或已损坏")
-                    return@launch
-                }
-                val (_, liveSnap) = pair
-                _liveSnapshot.value = liveSnap
-                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
-                _selectedLiveUrls.value = emptySet()
-                _bestActiveGroups.value = emptySet()
-                _activeTab.value = AppTab.LIVE
-                emitToast("已恢复直播源检测记录")
-            } else {
-                val pair = repository.loadSnapshotById(entity.id)
-                if (pair == null) {
-                    emitToast("影视源快照文件不存在或已损坏")
-                    return@launch
-                }
-                val (_, snap) = pair
-                _roots.value = RepoTreeSorter.orderTree(snap.roots)
-                _exportedConfig.value = snap.exportedConfig
-                _statistics.value = snap.statistics
-                _expandedNodeIds.value = emptySet()
-                _filterState.value = FilterState(availableOnly = true)
-                _activeTab.value = AppTab.VOD_RESULT
-                emitToast("已恢复影视源验证记录")
-            }
-        }
-    }
-
-    fun deleteHistory(id: Long) {
-        viewModelScope.launch {
-            repository.deleteHistoryById(id)
-            emitToast("已删除该条历史记录")
-        }
-    }
-
-    fun clearAllHistory() {
-        viewModelScope.launch {
-            repository.clearAllHistory()
-            emitToast("已清空全部历史记录")
-        }
-    }
-
-    // ==================== 影视源 JSON 导出 ====================
-    fun writeExportConfigToUri(targetUri: Uri) {
-        val cfg = _exportedConfig.value
-        if (cfg == null || cfg.urls.isEmpty()) {
-            emitToast("暂无可导出的可用单仓配置")
-            return
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val jsonText = repository.formatExportConfigJson(cfg)
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(jsonText.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开目标文件输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) {
-                    emitToast("配置已成功保存 (${cfg.urls.size} 条可用源)")
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    emitToast("保存失败：${err.message}")
-                }
-            }
-        }
-    }
-
-    fun getExportConfigJsonOrNull(): String? {
-        val cfg = _exportedConfig.value ?: return null
-        if (cfg.urls.isEmpty()) return null
-        return repository.formatExportConfigJson(cfg)
-    }
-
-    // ==================== V3.3 新增：Biecuile (.bcl / langhuan) 影视源参数导出与复制 ====================
-    fun getExportBclOrNull(): String? {
-        return BiecuileExporter.formatBclJson(
-            roots = _roots.value,
-            fallbackExported = _exportedConfig.value
-        )
-    }
-
-    fun writeExportBclToUri(targetUri: Uri) {
-        val bclConfig = BiecuileExporter.buildConfig(
-            roots = _roots.value,
-            fallbackExported = _exportedConfig.value
-        )
-        if (bclConfig.sources.isEmpty()) {
-            emitToast("暂无可导出的可用单仓配置")
-            return
-        }
-        val bclText = BiecuileExporter.formatBclJson(
-            roots = _roots.value,
-            fallbackExported = _exportedConfig.value
-        ) ?: return
-        val count = bclConfig.sources.size
-
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(bclText.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开 .bcl 目标文件输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) {
-                    emitToast("BCL 导出成功（共 $count 条可用源，后缀 .bcl）")
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    emitToast("BCL 导出失败：${err.message}")
-                }
-            }
-        }
-    }
-
-    // ==================== V3.1 内置直播源即点即播与同台秒切 ====================
-    fun playLiveChannel(item: LiveChannelItem) {
-        _playingLiveItem.value = item
-    }
-
-    fun closeLivePlayer() {
-        _playingLiveItem.value = null
-    }
-
-    fun getSameChannelBackups(item: LiveChannelItem): List<LiveChannelItem> {
-        val snap = _liveSnapshot.value ?: return listOf(item)
-        val key = item.canonicalKey.ifBlank { item.name }
-        val matches = snap.groups
-            .asSequence()
-            .flatMap { it.items.asSequence() }
-            .filter { it.ok && (it.canonicalKey.ifBlank { it.name }) == key }
-            .toList()
-        return if (matches.isEmpty()) listOf(item) else matches
-    }
-
-    fun stepLivePlayerChannel(delta: Int) {
-        val cur = _playingLiveItem.value ?: return
-        // V4.0 短剧/漫剧分集连播支持：按「上一集/下一集」或单集播完自动无缝切集
-        if (cur.id.startsWith("drama-ep:")) {
-            val hub = _dramaHubState.value
-            val drama = hub.selectedDrama ?: return
-            val eps = hub.episodes
-            if (eps.isEmpty()) return
-            val curEpIndex = cur.id.substringAfterLast(':').toIntOrNull() ?: 1
-            val pos = eps.indexOfFirst { it.index == curEpIndex }.coerceAtLeast(0)
-            val nextPos = (pos + delta).coerceIn(0, eps.lastIndex)
-            if (nextPos != pos) {
-                playDramaEpisode(drama, eps[nextPos])
-            }
-            return
-        }
-
-        val snap = _liveSnapshot.value ?: return
-        // 按每个标准频道取首条可用源组成换台序列，确保按「上一台/下一台」不会停留在同台重复源上
-        val uniqueChannels = LinkedHashMap<String, LiveChannelItem>()
-        for (grp in snap.groups) {
-            for (ch in grp.items) {
-                if (ch.ok) {
-                    uniqueChannels.putIfAbsent(ch.canonicalKey.ifBlank { ch.name }, ch)
-                }
-            }
-        }
-        val list = uniqueChannels.values.toList()
-        if (list.isEmpty()) return
-        val curKey = cur.canonicalKey.ifBlank { cur.name }
-        val idx = list.indexOfFirst { (it.canonicalKey.ifBlank { it.name }) == curKey }.coerceAtLeast(0)
-        val nextIdx = (idx + delta + list.size) % list.size
-        _playingLiveItem.value = list[nextIdx]
-    }
-
-    // ==================== V4.0 全量离线本地包 (.zip) 导出 ====================
-    fun writeLocalPackZipToUri(targetUri: Uri) {
-        if (_localPackProgress.value.running) {
-            emitToast("离线本地包正在构建中，请稍候")
-            return
-        }
-        val rootsSnap = _roots.value
-        val exportedSnap = _exportedConfig.value
-        if (rootsSnap.isEmpty() && (exportedSnap == null || exportedSnap.urls.isEmpty())) {
-            emitToast("请先扫描验证出可用影视源后再打包离线包")
-            return
-        }
-
-        _localPackProgress.value = LocalPackProgress(running = true, stageText = "准备构建离线本地包...", completed = 0, total = 5)
-        startTelemetryTicker()
-
-        viewModelScope.launch {
-            try {
-                val liveGroups = _liveSnapshot.value?.groups.orEmpty()
-                val chosenLiveUrls = _selectedLiveUrls.value.ifEmpty {
-                    liveGroups.flatMapTo(LinkedHashSet()) { LivePlaylistParser.selectOptimalUrlsForGroup(it) }
-                }
-
-                val report = localPackager.buildFullLocalPackToBytes(
-                    roots = rootsSnap,
-                    fallbackExported = exportedSnap,
-                    liveGroups = liveGroups,
-                    selectedLiveUrls = chosenLiveUrls,
-                    httpsOnly = settings.value.httpsOnly,
-                    onProgress = { stage, cur, tot ->
-                        _localPackProgress.value = LocalPackProgress(
-                            running = true,
-                            stageText = stage,
-                            completed = cur,
-                            total = tot
-                        )
-                    }
-                )
-
-                cachedLocalPackZipBytes = report.zipBytes
-
-                withContext(Dispatchers.IO) {
-                    getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                        out.write(report.zipBytes)
-                        out.flush()
-                    } ?: error("无法打开目标 ZIP 文件输出流")
-                }
-
-                val summary = "已打包 ${report.repoCount} 单仓 + ${report.jarCount} 个JAR插件 + ${report.liveChannelCount} 直播台 (${report.zipBytes.size / 1024}KB)"
-                _localPackProgress.value = LocalPackProgress(
-                    running = false,
-                    lastSummary = summary
-                )
-                emitToast("离线包导出成功！解压至根目录填 clan://localhost/TVBox/duo.json 即可")
-            } catch (e: Exception) {
-                _localPackProgress.value = LocalPackProgress(running = false)
-                emitToast("离线包构建失败：${e.message ?: e.javaClass.simpleName}")
-            } finally {
-                stopTelemetryTickerIfIdle()
-                refreshTelemetryOnce()
-            }
-        }
-    }
-
-    // ==================== V4.0 双格式漫画图源（异次元 + 开源阅读）抓取与导出 ====================
+    // ==================== 漫画源独立抓取与导出 ====================
     fun startComicScan() {
-        if (_isComicRunning.value || _isRunning.value || _isLiveRunning.value) {
-            emitToast("当前已有扫描任务正在运行")
+        if (_isComicRunning.value) {
+            emitToast("漫画源扫描正在运行中")
             return
         }
         val currentSettings = settings.value
         yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
         _isComicRunning.value = true
         startTelemetryTicker()
+        appendLog("漫画源", "启动异次元 + 开源阅读漫画源独立并发抓取")
 
         activeComicJob = viewModelScope.launch {
             try {
@@ -1046,9 +1026,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .map { it.url }
                     .filter { u ->
                         val low = u.lowercase(Locale.ROOT)
-                        low.contains("comic") || low.contains("legado") || low.contains("booksource") || low.endsWith(".txt") || low.endsWith(".json")
+                        low.contains("comic") || low.contains("legado") || low.endsWith(".json")
                     }
-
                 val snap = comicEngine.executeComicScan(
                     extraFeedUrls = extraUrls,
                     settings = currentSettings,
@@ -1057,14 +1036,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _comicSnapshot.value = snap
                 val yiciOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.YICIYUAN }
                 val legOk = snap.items.count { it.available && it.origin == ComicSourceOrigin.LEGADO }
-                emitToast("漫画源测速完成：异次元可用 $yiciOk 条 · 开源阅读可用 $legOk 条（已自动净化 ${snap.filteredAdultCount} 条不良源）")
+                appendLog("漫画源", "检测完成：异次元可用 $yiciOk 条，开源阅读可用 $legOk 条")
+                emitToast("漫画源测速完成：异次元可用 $yiciOk 条 · 开源阅读可用 $legOk 条")
             } catch (_: CancellationException) {
-                httpClient.cancelAllCalls()
                 _comicProgress.value = _comicProgress.value.copy(stage = ScanStage.CANCELLED, currentUrl = "已停止")
                 emitToast("已停止漫画源扫描")
             } catch (e: Exception) {
-                _comicProgress.value = _comicProgress.value.copy(stage = ScanStage.FAILED, currentUrl = e.message ?: "异常")
-                emitToast("漫画源扫描出错：${e.message ?: e.javaClass.simpleName}")
+                appendLog("漫画源", "异常：${e.message}", isError = true)
+                emitToast("漫画源扫描出错：${e.message}")
             } finally {
                 _isComicRunning.value = false
                 stopTelemetryTickerIfIdle()
@@ -1073,23 +1052,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cancelComicScan() {
-        if (!_isComicRunning.value) return
-        httpClient.cancelAllCalls()
-        activeComicJob?.cancel()
-    }
-
-    fun updateComicKeyword(q: String) {
-        _comicKeyword.value = q
-    }
-
-    fun updateComicOriginFilter(origin: ComicSourceOrigin?) {
-        _comicOriginFilter.value = origin
-    }
-
-    fun toggleComicOnlyAvailable() {
-        _comicOnlyAvailable.value = !_comicOnlyAvailable.value
-    }
+    fun cancelComicScan() { activeComicJob?.cancel() }
+    fun updateComicKeyword(q: String) { _comicKeyword.value = q }
+    fun updateComicOriginFilter(origin: ComicSourceOrigin?) { _comicOriginFilter.value = origin }
+    fun toggleComicOnlyAvailable() { _comicOnlyAvailable.value = !_comicOnlyAvailable.value }
 
     fun getExportComicJsonOrNull(origin: ComicSourceOrigin): String? {
         val snap = _comicSnapshot.value ?: return null
@@ -1103,32 +1069,672 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun writeExportComicJsonToUri(targetUri: Uri, origin: ComicSourceOrigin) {
         val jsonText = getExportComicJsonOrNull(origin) ?: return
+        writeStringToUri(targetUri, jsonText, "${origin.label} JSON 导出成功")
+    }
+
+    // ==================== V5.0 小说源独立抓取与导出 ====================
+    fun startNovelSourceScan() {
+        if (_isNovelSourceRunning.value) {
+            emitToast("小说源检测正在运行中")
+            return
+        }
+        val currentSettings = settings.value
+        yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
+        _isNovelSourceRunning.value = true
+        startTelemetryTicker()
+        appendLog("小说源", "启动悟道者 + 开源阅读小说书源独立并发抓取")
+
+        activeNovelSourceJob = viewModelScope.launch {
+            try {
+                val snap = novelEngine.executeNovelSourceScan(
+                    extraFeedUrls = emptyList(),
+                    settings = currentSettings,
+                    onProgress = { prog -> _novelSourceProgress.value = prog }
+                )
+                _novelScanSnapshot.value = snap
+                appendLog("小说源", "检测完成：可用书源 ${snap.availableCount}/${snap.items.size} 条，拦截违规 ${snap.filteredAdultCount} 条")
+                emitToast("小说源检测完成：可用 ${snap.availableCount} 条（已净化不良源 ${snap.filteredAdultCount} 条）")
+            } catch (_: CancellationException) {
+                emitToast("已停止小说源扫描")
+            } catch (e: Exception) {
+                appendLog("小说源", "异常：${e.message}", isError = true)
+                emitToast("小说源扫描出错：${e.message}")
+            } finally {
+                _isNovelSourceRunning.value = false
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
+    fun cancelNovelSourceScan() { activeNovelSourceJob?.cancel() }
+    fun updateNovelSourceKeyword(q: String) { _novelSourceKeyword.value = q }
+    fun toggleNovelSourceOnlyAvailable() { _novelSourceOnlyAvailable.value = !_novelSourceOnlyAvailable.value }
+
+    fun getExportNovelLegadoJsonOrNull(): String? {
+        val snap = _novelScanSnapshot.value
+        if (snap == null || snap.items.isEmpty()) {
+            emitToast("请先点击「抓取小说源」完成测速后再导出")
+            return null
+        }
+        return novelEngine.buildExportLegadoJson(snap.items)
+    }
+
+    fun writeExportNovelLegadoJsonToUri(targetUri: Uri) {
+        val text = getExportNovelLegadoJsonOrNull() ?: return
+        writeStringToUri(targetUri, text, "开源阅读小说书源 (.json) 导出成功")
+    }
+
+    // ==================== V5.0 音乐源 & 听书源 双独立抓取与导出 ====================
+    fun startMusicSourceScan() {
+        if (_isMusicSourceRunning.value) {
+            emitToast("音乐源检测正在运行中")
+            return
+        }
+        val currentSettings = settings.value
+        yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
+        _isMusicSourceRunning.value = true
+        startTelemetryTicker()
+        appendLog("音乐源", "启动悟道者与洛雪 LX Music 音源独立测速")
+
+        activeMusicSourceJob = viewModelScope.launch {
+            try {
+                val snap = audioMediaEngine.executeMusicSourceScan(
+                    settings = currentSettings,
+                    onProgress = { prog -> _musicSourceProgress.value = prog }
+                )
+                _musicSourceSnapshot.value = snap
+                appendLog("音乐源", "检测完成：可用洛雪音源 ${snap.availableCount}/${snap.totalCount} 路")
+                emitToast("音乐源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路")
+            } catch (_: CancellationException) {
+                emitToast("已停止音乐源检测")
+            } catch (e: Exception) {
+                appendLog("音乐源", "异常：${e.message}", isError = true)
+                emitToast("音乐源检测异常：${e.message}")
+            } finally {
+                _isMusicSourceRunning.value = false
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
+    fun cancelMusicSourceScan() { activeMusicSourceJob?.cancel() }
+
+    fun getExportMusicSourcesJsonOrNull(): String? {
+        val snap = _musicSourceSnapshot.value
+        if (snap == null || snap.items.isEmpty()) {
+            emitToast("请先点击「抓取音乐源」")
+            return null
+        }
+        return audioMediaEngine.buildMusicExportJson(snap.items)
+    }
+
+    fun writeExportMusicSourcesToUri(targetUri: Uri) {
+        val text = getExportMusicSourcesJsonOrNull() ?: return
+        writeStringToUri(targetUri, text, "音乐源索引 (.json) 导出成功")
+    }
+
+    fun startAudiobookSourceScan() {
+        if (_isAudiobookSourceRunning.value) {
+            emitToast("听书源检测正在运行中")
+            return
+        }
+        val currentSettings = settings.value
+        yscApp.currentHttpsOnlyPolicy = currentSettings.httpsOnly
+        _isAudiobookSourceRunning.value = true
+        startTelemetryTicker()
+        appendLog("听书源", "启动悟道者有声书源与我的听书订阅源独立测速")
+
+        activeAudiobookSourceJob = viewModelScope.launch {
+            try {
+                val snap = audioMediaEngine.executeAudiobookSourceScan(
+                    settings = currentSettings,
+                    onProgress = { prog -> _audiobookSourceProgress.value = prog }
+                )
+                _audiobookSourceSnapshot.value = snap
+                appendLog("听书源", "检测完成：可用听书源 ${snap.availableCount}/${snap.totalCount} 路")
+                emitToast("听书源检测完成：可用 ${snap.availableCount}/${snap.totalCount} 路")
+            } catch (_: CancellationException) {
+                emitToast("已停止听书源检测")
+            } catch (e: Exception) {
+                appendLog("听书源", "异常：${e.message}", isError = true)
+                emitToast("听书源检测异常：${e.message}")
+            } finally {
+                _isAudiobookSourceRunning.value = false
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
+    fun cancelAudiobookSourceScan() { activeAudiobookSourceJob?.cancel() }
+
+    fun getExportAudiobookSourcesJsonOrNull(): String? {
+        val snap = _audiobookSourceSnapshot.value
+        if (snap == null || snap.items.isEmpty()) {
+            emitToast("请先点击「抓取听书源」")
+            return null
+        }
+        return audioMediaEngine.buildAudiobookExportJson(snap.items)
+    }
+
+    fun writeExportAudiobookSourcesToUri(targetUri: Uri) {
+        val text = getExportAudiobookSourcesJsonOrNull() ?: return
+        writeStringToUri(targetUri, text, "听书源 (.json) 导出成功")
+    }
+
+    // ==================== V5.0 悟道者 12 路弹幕库测速与导出 ====================
+    fun startDanmuProbe() {
+        if (_isDanmuProbing.value) return
+        _isDanmuProbing.value = true
+        appendLog("弹幕库", "开始并发检测悟道者 12 路弹幕 API 节点")
+        viewModelScope.launch {
+            try {
+                val list = audioMediaEngine.probeDanmuSources(httpsOnly = settings.value.httpsOnly)
+                _danmuSources.value = list
+                val okCnt = list.count { it.available }
+                appendLog("弹幕库", "悟道者弹幕测速完成：在线 $okCnt/${list.size} 路")
+                emitToast("弹幕库测速完成：在线 $okCnt/${list.size} 路，点击任意条即可复制填入影视仓弹幕栏")
+            } catch (e: Exception) {
+                emitToast("弹幕测速异常：${e.message}")
+            } finally {
+                _isDanmuProbing.value = false
+            }
+        }
+    }
+
+    fun getExportDanmuJson(): String {
+        return prettyJson.encodeToString(_danmuSources.value)
+    }
+
+    // ==================== V5.0 书漫阁：内置漫画搜索、目录与条漫阅读器 ====================
+    fun selectComicReaderCategory(cat: String) {
+        _comicReaderCategory.value = cat
+        _comicReaderKeyword.value = ""
+        _loadingComicCatalog.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                comicReaderEngine.browseComics(cat, _comicReaderProvider.value)
+            }.getOrDefault(emptyList())
+            _comicBooks.value = list
+            _loadingComicCatalog.value = false
+        }
+    }
+
+    fun selectComicReaderProvider(provider: String) {
+        _comicReaderProvider.value = provider
+        if (_comicReaderKeyword.value.isNotBlank()) submitComicReaderSearch()
+        else selectComicReaderCategory(_comicReaderCategory.value)
+    }
+
+    fun updateComicReaderKeyword(kw: String) { _comicReaderKeyword.value = kw }
+
+    fun submitComicReaderSearch() {
+        val kw = _comicReaderKeyword.value.trim()
+        if (kw.isEmpty()) {
+            selectComicReaderCategory(_comicReaderCategory.value)
+            return
+        }
+        _loadingComicCatalog.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                comicReaderEngine.searchComics(kw, _comicReaderProvider.value)
+            }.getOrDefault(emptyList())
+            _comicBooks.value = list
+            _loadingComicCatalog.value = false
+            emitToast("漫画搜索「$kw」命中 ${list.size} 部")
+        }
+    }
+
+    fun openComicToc(comic: ComicBookItem) {
+        _selectedComicForToc.value = comic
+        _comicChapters.value = emptyList()
+        _loadingComicToc.value = true
+        viewModelScope.launch {
+            val chs = runCatching { comicReaderEngine.loadChapters(comic) }.getOrDefault(emptyList())
+            _comicChapters.value = chs
+            _loadingComicToc.value = false
+            if (chs.isEmpty()) emitToast("暂未获取到该漫画章节列表，可切换其他源搜索同名漫画")
+        }
+    }
+
+    fun closeComicToc() {
+        _selectedComicForToc.value = null
+        _comicChapters.value = emptyList()
+        _loadingComicToc.value = false
+    }
+
+    fun openComicChapterReader(comic: ComicBookItem, chapter: ComicChapterItem, allChapters: List<ComicChapterItem>? = null) {
+        val chList = allChapters ?: _comicChapters.value.ifEmpty { listOf(chapter) }
+        _selectedComicForToc.value = null
+        _comicReaderSession.value = ComicReaderSession(
+            comic = comic,
+            chapters = chList,
+            currentChapter = chapter,
+            loading = true
+        )
+        viewModelScope.launch {
+            val pageSet = runCatching { comicReaderEngine.loadChapterPages(comic, chapter) }
+                .getOrDefault(com.ysc.helper.model.ComicPageSet(emptyList()))
+            unifiedFavoritesStore.saveProgress(comic.id, chapter.index, chapter.title)
+            refreshGlobalFavoritesState()
+            _comicReaderSession.value = _comicReaderSession.value?.copy(
+                pageSet = pageSet,
+                loading = false,
+                error = if (pageSet.imageUrls.isEmpty()) "该话暂未解析到有效图床图片，可尝试上/下一话" else ""
+            )
+        }
+    }
+
+    fun switchComicReaderChapter(delta: Int) {
+        val sess = _comicReaderSession.value ?: return
+        val curPos = sess.chapters.indexOfFirst { it.chapterId == sess.currentChapter.chapterId }.coerceAtLeast(0)
+        val nextPos = curPos + delta
+        if (nextPos !in sess.chapters.indices) {
+            emitToast(if (delta < 0) "已经是第一话" else "已经是最新一话")
+            return
+        }
+        openComicChapterReader(sess.comic, sess.chapters[nextPos], sess.chapters)
+    }
+
+    fun closeComicReader() { _comicReaderSession.value = null }
+
+    suspend fun fetchComicImageBytes(url: String, referer: String, userAgent: String): ByteArray? {
+        return comicReaderEngine.fetchComicImageBytes(url, referer, userAgent)
+    }
+
+    fun toggleComicBookFavorite(comic: ComicBookItem) {
+        val prog = unifiedFavoritesStore.getProgress(comic.id)
+        val nowFav = unifiedFavoritesStore.toggleFavorite(
+            GlobalFavoriteItem(
+                id = comic.id,
+                category = FavoriteCategory.COMIC,
+                providerId = comic.providerId,
+                providerName = comic.providerName,
+                sourceId = comic.sourceComicId,
+                title = comic.title,
+                subtitle = comic.author.ifBlank { comic.tags },
+                coverUrl = comic.coverUrl,
+                coverReferer = comic.coverReferer,
+                extraTag = comic.tags,
+                lastProgressIndex = prog?.first ?: 0,
+                lastProgressTitle = prog?.second.orEmpty()
+            )
+        )
+        refreshGlobalFavoritesState()
+        emitToast(if (nowFav) "⭐ 已加入整体收藏：《${comic.title}》" else "已移出收藏：《${comic.title}》")
+    }
+
+    // ==================== V5.0 书漫阁：内置小说搜索、阅读与「下载整本 (.txt)」 ====================
+    fun selectNovelCategory(cat: String) {
+        _novelCategory.value = cat
+        _novelSearchKeyword.value = ""
+        _loadingNovelCatalog.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                novelEngine.browseNovels(cat, _novelProviderFilter.value)
+            }.getOrDefault(emptyList())
+            _novelBooks.value = list
+            _loadingNovelCatalog.value = false
+        }
+    }
+
+    fun selectNovelProviderFilter(provider: String) {
+        _novelProviderFilter.value = provider
+        if (_novelSearchKeyword.value.isNotBlank()) submitNovelSearch()
+        else selectNovelCategory(_novelCategory.value)
+    }
+
+    fun updateNovelSearchKeyword(kw: String) { _novelSearchKeyword.value = kw }
+
+    fun submitNovelSearch() {
+        val kw = _novelSearchKeyword.value.trim()
+        if (kw.isEmpty()) {
+            selectNovelCategory(_novelCategory.value)
+            return
+        }
+        _loadingNovelCatalog.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                novelEngine.searchNovels(kw, _novelProviderFilter.value)
+            }.getOrDefault(emptyList())
+            _novelBooks.value = list
+            _loadingNovelCatalog.value = false
+            emitToast("搜书「$kw」共命中 ${list.size} 本")
+        }
+    }
+
+    fun openNovelToc(book: NovelBookItem) {
+        _selectedNovelForToc.value = book
+        _novelChapters.value = emptyList()
+        _loadingNovelToc.value = true
+        viewModelScope.launch {
+            val chs = runCatching { novelEngine.loadChapters(book) }.getOrDefault(emptyList())
+            _novelChapters.value = chs
+            _loadingNovelToc.value = false
+            if (chs.isEmpty()) emitToast("暂未获取到《${book.title}》目录")
+        }
+    }
+
+    fun closeNovelToc() {
+        _selectedNovelForToc.value = null
+        _novelChapters.value = emptyList()
+        _loadingNovelToc.value = false
+    }
+
+    fun openNovelReader(book: NovelBookItem, preferredChapterIndex: Int? = null) {
+        _selectedNovelForToc.value = null
+        val savedIdx = preferredChapterIndex ?: unifiedFavoritesStore.getProgress(book.id)?.first ?: 0
+        _novelReaderSession.value = NovelReaderSession(
+            book = book,
+            chapters = emptyList(),
+            currentChapter = NovelChapterItem(index = savedIdx, chapterId = "", title = "正在加载章节..."),
+            loading = true
+        )
+        viewModelScope.launch {
+            val chs = runCatching { novelEngine.loadChapters(book) }.getOrDefault(emptyList())
+            if (chs.isEmpty()) {
+                _novelReaderSession.value = _novelReaderSession.value?.copy(
+                    loading = false,
+                    error = "未能加载该书章节目录，请检查网络或切换书源"
+                )
+                return@launch
+            }
+            val targetCh = chs.getOrNull(savedIdx.coerceIn(0, chs.lastIndex)) ?: chs.first()
+            loadNovelChapterIntoSession(book, chs, targetCh)
+        }
+    }
+
+    fun switchNovelReaderChapter(targetIndex: Int) {
+        val sess = _novelReaderSession.value ?: return
+        if (targetIndex !in sess.chapters.indices) {
+            emitToast(if (targetIndex < 0) "已经是第一章" else "已经是最后一章")
+            return
+        }
+        val nextCh = sess.chapters[targetIndex]
+        _novelReaderSession.value = sess.copy(currentChapter = nextCh, loading = true, error = "")
+        viewModelScope.launch {
+            loadNovelChapterIntoSession(sess.book, sess.chapters, nextCh)
+        }
+    }
+
+    private suspend fun loadNovelChapterIntoSession(
+        book: NovelBookItem,
+        chapters: List<NovelChapterItem>,
+        chapter: NovelChapterItem
+    ) {
+        val (text, fromOffline) = runCatching { novelEngine.loadChapterContent(book, chapter) }
+            .getOrDefault("" to false)
+        unifiedFavoritesStore.saveProgress(book.id, chapter.index, chapter.title)
+        refreshGlobalFavoritesState()
+        _novelReaderSession.value = NovelReaderSession(
+            book = book,
+            chapters = chapters,
+            currentChapter = chapter,
+            contentText = text,
+            loading = false,
+            error = if (text.isBlank()) "本章正文加载失败，请点击重试或切换上下章" else "",
+            fromOfflineCache = fromOffline
+        )
+    }
+
+    fun closeNovelReader() { _novelReaderSession.value = null }
+
+    fun startFullNovelDownload(book: NovelBookItem) {
+        if (_novelDownloadProgress.value.running) {
+            emitToast("当前正在下载《${_novelDownloadProgress.value.bookTitle}》，请稍候")
+            return
+        }
+        appendLog("整本下载", "启动多线程全本缓存：《${book.title}》(${book.providerName})")
+        activeNovelDownloadJob = viewModelScope.launch {
+            try {
+                val rec = novelEngine.downloadFullNovelTxt(
+                    book = book,
+                    concurrency = 10,
+                    onProgress = { prog -> _novelDownloadProgress.value = prog }
+                )
+                _offlineNovels.value = novelEngine.getOfflineNovels()
+                appendLog("整本下载", "《${book.title}》全本 ${rec.chapterCount} 章缓存完成 (${rec.totalChars / 10000}万字)")
+                emitToast("✅《${book.title}》整本 ${rec.chapterCount} 章已离线缓存！可断网秒读或导出 .txt")
+            } catch (_: CancellationException) {
+                _novelDownloadProgress.value = NovelDownloadProgress(running = false, statusText = "已取消整本下载")
+                emitToast("已取消整本下载")
+            } catch (e: Exception) {
+                _novelDownloadProgress.value = NovelDownloadProgress(
+                    running = false,
+                    bookId = book.id,
+                    bookTitle = book.title,
+                    error = e.message.orEmpty()
+                )
+                appendLog("整本下载", "《${book.title}》下载失败：${e.message}", isError = true)
+                emitToast("整本下载失败：${e.message}")
+            }
+        }
+    }
+
+    fun cancelFullNovelDownload() {
+        activeNovelDownloadJob?.cancel()
+    }
+
+    fun prepareExportOfflineNovelTxt(bookId: String): String? {
+        if (!novelEngine.isNovelDownloaded(bookId)) {
+            emitToast("请先点击「下载整本」完成全书缓存后再导出 TXT")
+            return null
+        }
+        pendingTxtExportBookId = bookId
+        val rec = _offlineNovels.value.firstOrNull { it.book.id == bookId }
+        val cleanTitle = rec?.book?.title?.replace(Regex("[\\\\/:*?\"<>|]"), "_") ?: "novel"
+        return "《$cleanTitle》全本.txt"
+    }
+
+    fun writePendingOfflineNovelTxtToUri(targetUri: Uri) {
+        val bid = pendingTxtExportBookId ?: return
+        val bytes = novelEngine.readOfflineFullTxtBytes(bid)
+        if (bytes == null || bytes.isEmpty()) {
+            emitToast("离线 TXT 缓存文件不存在")
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(jsonText.toByteArray(Charsets.UTF_8))
+                    out.write(bytes)
                     out.flush()
-                } ?: error("无法打开漫画源导出流")
+                } ?: error("无法写入目标文件")
             }.onSuccess {
                 withContext(Dispatchers.Main) {
-                    emitToast("${origin.label} JSON 导出成功")
+                    emitToast("全本 TXT 小说已成功保存到手机 (${bytes.size / 1024}KB)")
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
-                    emitToast("漫画源导出失败：${err.message}")
+                    emitToast("TXT 导出失败：${err.message}")
                 }
             }
         }
     }
 
-    // ==================== V4.0 绿色短剧 / 漫剧 聚合搜看与双格式导出 ====================
+    fun deleteOfflineNovel(bookId: String) {
+        _offlineNovels.value = novelEngine.deleteOfflineNovel(bookId)
+        emitToast("已删除本地离线小说缓存")
+    }
+
+    fun toggleNovelFavorite(book: NovelBookItem) {
+        val prog = unifiedFavoritesStore.getProgress(book.id)
+        val nowFav = unifiedFavoritesStore.toggleFavorite(
+            GlobalFavoriteItem(
+                id = book.id,
+                category = FavoriteCategory.NOVEL,
+                providerId = book.providerId,
+                providerName = book.providerName,
+                sourceId = book.sourceBookId,
+                title = book.title,
+                subtitle = listOf(book.author, book.wordCountText).filter { it.isNotBlank() }.joinToString(" · "),
+                coverUrl = book.coverUrl,
+                extraTag = book.category,
+                lastProgressIndex = prog?.first ?: 0,
+                lastProgressTitle = prog?.second.orEmpty()
+            )
+        )
+        refreshGlobalFavoritesState()
+        emitToast(if (nowFav) "⭐ 已加入整体收藏：《${book.title}》" else "已移出收藏：《${book.title}》")
+    }
+
+    // ==================== V5.0 视听厅：在线听书 & 在线音乐播放控制 ====================
+    fun loadAudiobookCategory(catLabel: String) {
+        _audiobookCategory.value = catLabel
+        _audiobookKeyword.value = ""
+        _loadingAudiobooks.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                audioMediaEngine.browseListenCatalog(AudioSourceKind.AUDIOBOOK, catLabel)
+            }.getOrDefault(emptyList())
+            _audiobookItems.value = list
+            _loadingAudiobooks.value = false
+        }
+    }
+
+    fun updateAudiobookKeyword(kw: String) { _audiobookKeyword.value = kw }
+
+    fun submitAudiobookSearch() {
+        val kw = _audiobookKeyword.value.trim()
+        if (kw.isEmpty()) {
+            loadAudiobookCategory(_audiobookCategory.value)
+            return
+        }
+        _loadingAudiobooks.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                audioMediaEngine.searchListenItems(AudioSourceKind.AUDIOBOOK, kw)
+            }.getOrDefault(emptyList())
+            _audiobookItems.value = list
+            _loadingAudiobooks.value = false
+            emitToast("听书搜索「$kw」命中 ${list.size} 项")
+        }
+    }
+
+    fun openAudioItemOrAlbum(item: AudioPlayableItem, contextQueue: List<AudioPlayableItem>) {
+        if (item.providerId == AudioMediaEngine.PROVIDER_BOOKAN && item.id.contains(":album:")) {
+            _selectedAudioAlbum.value = item
+            _audioAlbumTracks.value = emptyList()
+            _loadingAlbumTracks.value = true
+            viewModelScope.launch {
+                val tracks = runCatching { audioMediaEngine.loadAudiobookAlbumTracks(item) }.getOrDefault(emptyList())
+                _audioAlbumTracks.value = tracks
+                _loadingAlbumTracks.value = false
+                if (tracks.isEmpty()) emitToast("该专辑暂无可播放音频章节")
+            }
+        } else {
+            playAudioTrack(item, contextQueue)
+        }
+    }
+
+    fun closeAudioAlbumSheet() {
+        _selectedAudioAlbum.value = null
+        _audioAlbumTracks.value = emptyList()
+        _loadingAlbumTracks.value = false
+    }
+
+    fun loadMusicCategory(catLabel: String) {
+        _musicCategory.value = catLabel
+        _musicKeyword.value = ""
+        _loadingMusic.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                audioMediaEngine.browseListenCatalog(AudioSourceKind.MUSIC, catLabel)
+            }.getOrDefault(emptyList())
+            _musicItems.value = list
+            _loadingMusic.value = false
+        }
+    }
+
+    fun updateMusicKeyword(kw: String) { _musicKeyword.value = kw }
+
+    fun submitMusicSearch() {
+        val kw = _musicKeyword.value.trim()
+        if (kw.isEmpty()) {
+            loadMusicCategory(_musicCategory.value)
+            return
+        }
+        _loadingMusic.value = true
+        viewModelScope.launch {
+            val list = runCatching {
+                audioMediaEngine.searchListenItems(AudioSourceKind.MUSIC, kw)
+            }.getOrDefault(emptyList())
+            _musicItems.value = list
+            _loadingMusic.value = false
+            emitToast("音乐搜索「$kw」命中 ${list.size} 首")
+        }
+    }
+
+    fun playAudioTrack(track: AudioPlayableItem, queue: List<AudioPlayableItem> = listOf(track)) {
+        _selectedAudioAlbum.value = null
+        val safeQueue = queue.ifEmpty { listOf(track) }
+        _audioPlaybackSession.value = AudioPlaybackSession(
+            queue = safeQueue,
+            currentTrack = track,
+            resolvedStreamUrl = track.streamUrl,
+            resolving = track.streamUrl.isBlank()
+        )
+        if (track.streamUrl.isNotBlank()) return
+
+        viewModelScope.launch {
+            val resolvedUrl = runCatching { audioMediaEngine.resolvePlayableStreamUrl(track) }.getOrNull()
+            if (resolvedUrl.isNullOrBlank()) {
+                _audioPlaybackSession.value = _audioPlaybackSession.value?.copy(
+                    resolving = false,
+                    error = "当前音频源受版权保护或暂不可播，请切换其他曲目"
+                )
+                emitToast("未能解析到直链音频流，请尝试同列表其他音源")
+            } else {
+                _audioPlaybackSession.value = _audioPlaybackSession.value?.copy(
+                    resolvedStreamUrl = resolvedUrl,
+                    resolving = false,
+                    error = ""
+                )
+            }
+        }
+    }
+
+    fun stepAudioTrack(delta: Int) {
+        val sess = _audioPlaybackSession.value ?: return
+        if (sess.queue.isEmpty()) return
+        val curIdx = sess.queue.indexOfFirst { it.id == sess.currentTrack.id }.coerceAtLeast(0)
+        val nextIdx = (curIdx + delta + sess.queue.size) % sess.queue.size
+        playAudioTrack(sess.queue[nextIdx], sess.queue)
+    }
+
+    fun closeAudioPlayer() {
+        _audioPlaybackSession.value = null
+    }
+
+    fun toggleAudioFavorite(item: AudioPlayableItem) {
+        val favCat = if (item.kind == AudioSourceKind.AUDIOBOOK) FavoriteCategory.AUDIOBOOK else FavoriteCategory.MUSIC
+        val nowFav = unifiedFavoritesStore.toggleFavorite(
+            GlobalFavoriteItem(
+                id = item.id,
+                category = favCat,
+                providerId = item.providerId,
+                providerName = item.providerName,
+                sourceId = item.sourceId,
+                title = item.title,
+                subtitle = item.artistOrAuthor.ifBlank { item.remark },
+                coverUrl = item.coverUrl,
+                extraTag = item.remark,
+                directStreamUrl = item.streamUrl
+            )
+        )
+        refreshGlobalFavoritesState()
+        emitToast(if (nowFav) "⭐ 已加入整体收藏：《${item.title}》" else "已移出收藏：《${item.title}》")
+    }
+
+    // ==================== 漫短剧与爱看机器人 VOD 控制（同步全局整体收藏） ====================
     fun refreshDramaHubAndProbes() {
         val cur = _dramaHubState.value
         if (cur.probing) return
         _dramaHubState.value = cur.copy(
             probing = true,
             loadingCatalog = true,
-            statusNote = "正在多线程并发体检绿色漫剧/短剧直连源与TVBox接口仓..."
+            statusNote = "正在多线程并发体检 10 大绿色漫剧/短剧/影视直连引擎..."
         )
         viewModelScope.launch {
             try {
@@ -1142,13 +1748,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val okProvCnt = providers.count { it.available }
                 val okRepoCnt = exportRepos.count { it.available }
+                appendLog("视听厅", "10大视频引擎体检完成：在线 $okProvCnt/${providers.size}，外网短剧仓 $okRepoCnt 条")
                 _dramaHubState.value = _dramaHubState.value.copy(
                     probing = false,
                     loadingCatalog = false,
                     providers = providers,
                     exportRepos = exportRepos,
                     dramas = dramas,
-                    statusNote = "直连源在线 $okProvCnt/${providers.size} · 可导出短剧仓 $okRepoCnt 条 · 当前展示 ${dramas.size} 部"
+                    statusNote = "直连引擎在线 $okProvCnt/${providers.size} · 可导出短剧仓 $okRepoCnt 条 · 展示 ${dramas.size} 部"
                 )
             } catch (e: Exception) {
                 _dramaHubState.value = _dramaHubState.value.copy(
@@ -1170,7 +1777,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadingCatalog = false,
                 favorites = favs,
                 dramas = favs,
-                statusNote = "收藏夹共 ${favs.size} 部漫剧/短剧"
+                statusNote = "影视/短剧收藏共 ${favs.size} 部（已同步至全局整体收藏）"
             )
             return
         }
@@ -1206,18 +1813,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectDramaProviderFilter(providerId: String) {
         val cur = _dramaHubState.value
-        _dramaHubState.value = cur.copy(
-            selectedProviderFilter = providerId,
-            loadingCatalog = true
-        )
+        _dramaHubState.value = cur.copy(selectedProviderFilter = providerId, loadingCatalog = true)
         viewModelScope.launch {
             val kw = _dramaHubState.value.searchKeyword
             val list = runCatching {
-                if (kw.isNotBlank()) {
-                    shortDramaEngine.searchDramas(kw, providerId)
-                } else {
-                    shortDramaEngine.browseDramas(_dramaHubState.value.selectedCategory, providerId)
-                }
+                if (kw.isNotBlank()) shortDramaEngine.searchDramas(kw, providerId)
+                else shortDramaEngine.browseDramas(_dramaHubState.value.selectedCategory, providerId)
             }.getOrDefault(emptyList())
             _dramaHubState.value = _dramaHubState.value.copy(
                 loadingCatalog = false,
@@ -1238,10 +1839,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectDramaCategory(cur.selectedCategory)
             return
         }
-        _dramaHubState.value = cur.copy(
-            loadingCatalog = true,
-            statusNote = "正在多源并发搜索「$kw」..."
-        )
+        _dramaHubState.value = cur.copy(loadingCatalog = true, statusNote = "正在 10 源并发搜索「$kw」...")
         viewModelScope.launch {
             val list = runCatching {
                 shortDramaEngine.searchDramas(kw, _dramaHubState.value.selectedProviderFilter)
@@ -1249,7 +1847,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _dramaHubState.value = _dramaHubState.value.copy(
                 loadingCatalog = false,
                 dramas = list,
-                statusNote = "搜索「$kw」共命中 ${list.size} 部漫剧/短剧"
+                statusNote = "搜索「$kw」共命中 ${list.size} 部影视/漫短剧"
             )
         }
     }
@@ -1262,47 +1860,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         viewModelScope.launch {
             val eps = runCatching { shortDramaEngine.loadEpisodes(drama) }.getOrDefault(emptyList())
-            _dramaHubState.value = _dramaHubState.value.copy(
-                loadingDetail = false,
-                episodes = eps
-            )
-            if (eps.isEmpty()) {
-                emitToast("该剧集暂未返回可用分集列表")
-            }
+            _dramaHubState.value = _dramaHubState.value.copy(loadingDetail = false, episodes = eps)
+            if (eps.isEmpty()) emitToast("该剧集暂未返回可用分集列表")
         }
     }
 
     fun closeDramaEpisodes() {
-        _dramaHubState.value = _dramaHubState.value.copy(
-            selectedDrama = null,
-            episodes = emptyList(),
-            loadingDetail = false
-        )
+        _dramaHubState.value = _dramaHubState.value.copy(selectedDrama = null, episodes = emptyList(), loadingDetail = false)
     }
 
     fun toggleDramaFavorite(drama: DramaItem) {
         val nowFav = dramaLibraryStore.toggleFavorite(drama)
+        if (nowFav) {
+            unifiedFavoritesStore.upsertFavorite(
+                GlobalFavoriteItem(
+                    id = drama.id,
+                    category = FavoriteCategory.DRAMA_VOD,
+                    providerId = drama.providerId,
+                    providerName = drama.providerName,
+                    sourceId = drama.sourceId,
+                    title = drama.title,
+                    subtitle = drama.remark.ifBlank { drama.category },
+                    coverUrl = drama.coverUrl,
+                    extraTag = drama.category
+                )
+            )
+        } else {
+            unifiedFavoritesStore.removeFavorite(drama.id)
+        }
         val favList = dramaLibraryStore.getFavorites()
         val cur = _dramaHubState.value
         _dramaHubState.value = cur.copy(
             favorites = favList,
-            dramas = if (cur.selectedCategory == ShortDramaEngine.CATEGORY_FAVORITES && cur.searchKeyword.isBlank()) {
-                favList
-            } else {
-                cur.dramas
-            }
+            dramas = if (cur.selectedCategory == ShortDramaEngine.CATEGORY_FAVORITES && cur.searchKeyword.isBlank()) favList else cur.dramas
         )
-        emitToast(if (nowFav) "⭐ 已加入收藏：《${drama.title}》" else "已移出收藏：《${drama.title}》")
+        refreshGlobalFavoritesState()
+        emitToast(if (nowFav) "⭐ 已加入整体收藏：《${drama.title}》" else "已移出收藏：《${drama.title}》")
     }
 
     fun saveDramaWatchProgress(drama: DramaItem, episodeIndex: Int, episodeTitle: String, positionMs: Long) {
-        val hist = dramaLibraryStore.recordWatchProgress(
-            drama = drama,
-            episodeIndex = episodeIndex,
-            episodeTitle = episodeTitle,
-            positionMs = positionMs
-        )
+        val hist = dramaLibraryStore.recordWatchProgress(drama, episodeIndex, episodeTitle, positionMs)
         _dramaHubState.value = _dramaHubState.value.copy(watchHistory = hist)
+        unifiedFavoritesStore.saveProgress(drama.id, episodeIndex, episodeTitle)
+        refreshGlobalFavoritesState()
     }
 
     fun clearDramaWatchHistory() {
@@ -1310,18 +1910,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _dramaHubState.value
         _dramaHubState.value = cur.copy(
             watchHistory = cleared,
-            dramas = if (cur.selectedCategory == ShortDramaEngine.CATEGORY_HISTORY && cur.searchKeyword.isBlank()) {
-                emptyList()
-            } else {
-                cur.dramas
-            }
+            dramas = if (cur.selectedCategory == ShortDramaEngine.CATEGORY_HISTORY && cur.searchKeyword.isBlank()) emptyList() else cur.dramas
         )
-        emitToast("已清空漫剧/短剧观看历史")
+        emitToast("已清空观看历史")
     }
 
-    /**
-     * 一键续播（若存在观看历史则直接从上次集数与毫秒进度恢复连播，否则打开选集弹窗）
-     */
     fun resumeDramaFromRecord(drama: DramaItem) {
         val record = dramaLibraryStore.getWatchRecord(drama.id)
         if (record == null) {
@@ -1365,17 +1958,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } ?: shortDramaEngine.loadEpisodes(drama)
 
                 val fullEps = if (existingEps.isNotEmpty()) existingEps else listOf(episode)
-                startOrSwitchDramaSession(
-                    drama = drama,
-                    episodes = fullEps,
-                    episode = episode,
-                    resumePosMs = resumePositionMs
-                )
-                // 进入专属竖屏沉浸播放器后自动收起选集弹窗，剧单由 DramaPlaybackSession 独立持有，确保无限连播不中断
-                _dramaHubState.value = _dramaHubState.value.copy(
-                    selectedDrama = null,
-                    loadingDetail = false
-                )
+                startOrSwitchDramaSession(drama, fullEps, episode, resumePositionMs)
+                _dramaHubState.value = _dramaHubState.value.copy(selectedDrama = null, loadingDetail = false)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -1392,12 +1976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dramaSwitchJob?.cancel()
         dramaSwitchJob = viewModelScope.launch {
             try {
-                startOrSwitchDramaSession(
-                    drama = currentSession.drama,
-                    episodes = currentSession.episodes,
-                    episode = episode,
-                    resumePosMs = 0L
-                )
+                startOrSwitchDramaSession(currentSession.drama, currentSession.episodes, episode, 0L)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -1424,16 +2003,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 prewarmedDramaStreams[cacheKey] = it
             }
 
-        val hist = dramaLibraryStore.recordWatchProgress(
-            drama = drama,
-            episodeIndex = resolved.index,
-            episodeTitle = resolved.title,
-            positionMs = resumePosMs
-        )
+        val hist = dramaLibraryStore.recordWatchProgress(drama, resolved.index, resolved.title, resumePosMs)
         _dramaHubState.value = _dramaHubState.value.copy(watchHistory = hist)
+        unifiedFavoritesStore.saveProgress(drama.id, resolved.index, resolved.title)
 
-        // 关闭直播播放器以避免双解码器冲突
+        // 暂停背景音频与直播流以避免多音轨冲突
         _playingLiveItem.value = null
+        _audioPlaybackSession.value = null
         _dramaPlayerSession.value = DramaPlaybackSession(
             drama = drama,
             episodes = episodes,
@@ -1445,7 +2021,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             switchingEpisode = false
         )
 
-        // 后台异步预解析下一集视频流，实现单集播完自动切入下一集 0 等待
         val curIdx = episodes.indexOfFirst { it.index == episode.index }
         if (curIdx >= 0 && curIdx + 1 < episodes.size) {
             val nextEp = episodes[curIdx + 1]
@@ -1462,40 +2037,324 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ==================== V5.0 全局整体收藏中心与一键直达 ====================
+    fun refreshGlobalFavoritesState() {
+        _globalFavorites.value = unifiedFavoritesStore.getAllFavorites()
+        _globalFavoritesStats.value = unifiedFavoritesStore.computeStatistics()
+    }
+
+    fun selectFavoritesCategoryFilter(category: FavoriteCategory?) {
+        _favoritesCategoryFilter.value = category
+    }
+
+    fun updateFavoritesKeyword(kw: String) {
+        _favoritesKeyword.value = kw
+    }
+
+    fun isItemGlobalFavorite(id: String): Boolean {
+        return _globalFavorites.value.any { it.id == id }
+    }
+
+    fun removeGlobalFavoriteItem(item: GlobalFavoriteItem) {
+        unifiedFavoritesStore.removeFavorite(item.id)
+        if (item.category == FavoriteCategory.DRAMA_VOD) {
+            // 同步移除短剧本地收藏状态
+            if (dramaLibraryStore.isFavorite(item.id)) {
+                dramaLibraryStore.toggleFavorite(
+                    DramaItem(
+                        id = item.id,
+                        providerId = item.providerId,
+                        providerName = item.providerName,
+                        sourceId = item.sourceId,
+                        title = item.title
+                    )
+                )
+                _dramaHubState.value = _dramaHubState.value.copy(favorites = dramaLibraryStore.getFavorites())
+            }
+        }
+        refreshGlobalFavoritesState()
+        emitToast("已从整体收藏移除：《${item.title}》")
+    }
+
+    fun clearAllGlobalFavorites() {
+        unifiedFavoritesStore.clearAll()
+        refreshGlobalFavoritesState()
+        emitToast("已清空全部整体收藏记录")
+    }
+
+    fun writeGlobalFavoritesBackupToUri(targetUri: Uri) {
+        val text = unifiedFavoritesStore.exportBackupJson()
+        writeStringToUri(targetUri, text, "整体收藏备份导出成功（共 ${_globalFavorites.value.size} 项）")
+    }
+
+    /**
+     * 在「整体收藏」点击任意条目 -> 自动智能调起对应内置播放器/阅读器！
+     */
+    fun openGlobalFavoriteItem(item: GlobalFavoriteItem) {
+        when (item.category) {
+            FavoriteCategory.DRAMA_VOD -> {
+                _activeTab.value = AppTab.WATCH_LISTEN
+                _watchListenSubTab.value = WatchListenSubTab.DRAMA_VOD
+                val drama = DramaItem(
+                    id = item.id,
+                    providerId = item.providerId,
+                    providerName = item.providerName,
+                    sourceId = item.sourceId,
+                    title = item.title,
+                    coverUrl = item.coverUrl,
+                    category = item.extraTag,
+                    remark = item.subtitle
+                )
+                resumeDramaFromRecord(drama)
+            }
+            FavoriteCategory.COMIC -> {
+                _activeTab.value = AppTab.READ_HUB
+                _readHubSubTab.value = ReadHubSubTab.COMIC_READER
+                val comic = ComicBookItem(
+                    id = item.id,
+                    providerId = item.providerId,
+                    providerName = item.providerName,
+                    sourceComicId = item.sourceId,
+                    title = item.title,
+                    author = item.subtitle,
+                    coverUrl = item.coverUrl,
+                    coverReferer = item.coverReferer,
+                    tags = item.extraTag
+                )
+                openComicToc(comic)
+            }
+            FavoriteCategory.NOVEL -> {
+                _activeTab.value = AppTab.READ_HUB
+                _readHubSubTab.value = ReadHubSubTab.NOVEL_READER
+                val book = NovelBookItem(
+                    id = item.id,
+                    providerId = item.providerId,
+                    providerName = item.providerName,
+                    sourceBookId = item.sourceId,
+                    title = item.title,
+                    author = item.subtitle,
+                    coverUrl = item.coverUrl,
+                    category = item.extraTag
+                )
+                openNovelReader(book, item.lastProgressIndex)
+            }
+            FavoriteCategory.AUDIOBOOK -> {
+                _activeTab.value = AppTab.WATCH_LISTEN
+                _watchListenSubTab.value = WatchListenSubTab.AUDIOBOOK
+                val audio = AudioPlayableItem(
+                    id = item.id,
+                    kind = AudioSourceKind.AUDIOBOOK,
+                    providerId = item.providerId,
+                    providerName = item.providerName,
+                    sourceId = item.sourceId,
+                    albumId = item.sourceId,
+                    title = item.title,
+                    artistOrAuthor = item.subtitle,
+                    coverUrl = item.coverUrl,
+                    streamUrl = item.directStreamUrl,
+                    remark = item.extraTag
+                )
+                openAudioItemOrAlbum(audio, listOf(audio))
+            }
+            FavoriteCategory.MUSIC -> {
+                _activeTab.value = AppTab.WATCH_LISTEN
+                _watchListenSubTab.value = WatchListenSubTab.MUSIC
+                val track = AudioPlayableItem(
+                    id = item.id,
+                    kind = AudioSourceKind.MUSIC,
+                    providerId = item.providerId,
+                    providerName = item.providerName,
+                    sourceId = item.sourceId,
+                    title = item.title,
+                    artistOrAuthor = item.subtitle,
+                    coverUrl = item.coverUrl,
+                    streamUrl = item.directStreamUrl,
+                    remark = item.extraTag
+                )
+                playAudioTrack(track, listOf(track))
+            }
+        }
+    }
+
+    // ==================== 历史归档与通用导出 / 离线包 / 直播播放器 ====================
+    fun restoreHistory(entity: ScanHistoryEntity) {
+        viewModelScope.launch {
+            if (entity.recordType == ScanHistoryEntity.TYPE_LIVE) {
+                val pair = repository.loadLiveSnapshotById(entity.id) ?: run {
+                    emitToast("直播源快照文件不存在")
+                    return@launch
+                }
+                val (_, liveSnap) = pair
+                _liveSnapshot.value = liveSnap
+                _expandedLiveGroups.value = liveSnap.groups.take(2).mapTo(LinkedHashSet()) { it.name }
+                _selectedLiveUrls.value = emptySet()
+                _bestActiveGroups.value = emptySet()
+                _activeTab.value = AppTab.SOURCE_HUB
+                _sourceHubSubTab.value = SourceHubSubTab.LIVE
+                emitToast("已恢复直播源检测记录")
+            } else {
+                val pair = repository.loadSnapshotById(entity.id) ?: run {
+                    emitToast("影视源快照文件不存在")
+                    return@launch
+                }
+                val (_, snap) = pair
+                _roots.value = RepoTreeSorter.orderTree(snap.roots)
+                _exportedConfig.value = snap.exportedConfig
+                _statistics.value = snap.statistics
+                _expandedNodeIds.value = emptySet()
+                _filterState.value = FilterState(availableOnly = true)
+                _activeTab.value = AppTab.SOURCE_HUB
+                _sourceHubSubTab.value = SourceHubSubTab.VOD
+                emitToast("已恢复影视源验证记录")
+            }
+        }
+    }
+
+    fun deleteHistory(id: Long) {
+        viewModelScope.launch {
+            repository.deleteHistoryById(id)
+            emitToast("已删除该条历史记录")
+        }
+    }
+
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            repository.clearAllHistory()
+            emitToast("已清空全部历史记录")
+        }
+    }
+
+    fun getExportConfigJsonOrNull(): String? {
+        val cfg = _exportedConfig.value ?: return null
+        if (cfg.urls.isEmpty()) return null
+        return repository.formatExportConfigJson(cfg)
+    }
+
+    fun writeExportConfigToUri(targetUri: Uri) {
+        val text = getExportConfigJsonOrNull()
+        if (text == null) {
+            emitToast("暂无可导出的可用单仓配置")
+            return
+        }
+        writeStringToUri(targetUri, text, "影视源配置已保存 (${_exportedConfig.value?.urls?.size ?: 0} 条)")
+    }
+
+    fun getExportBclOrNull(): String? {
+        return BiecuileExporter.formatBclJson(roots = _roots.value, fallbackExported = _exportedConfig.value)
+    }
+
+    fun writeExportBclToUri(targetUri: Uri) {
+        val bclText = getExportBclOrNull()
+        if (bclText == null) {
+            emitToast("暂无可导出的可用单仓配置")
+            return
+        }
+        writeStringToUri(targetUri, bclText, "Biecuile (.bcl) 导出成功")
+    }
+
+    fun playLiveChannel(item: LiveChannelItem) {
+        _audioPlaybackSession.value = null
+        _playingLiveItem.value = item
+    }
+
+    fun closeLivePlayer() { _playingLiveItem.value = null }
+
+    fun getSameChannelBackups(item: LiveChannelItem): List<LiveChannelItem> {
+        val snap = _liveSnapshot.value ?: return listOf(item)
+        val key = item.canonicalKey.ifBlank { item.name }
+        val matches = snap.groups.asSequence()
+            .flatMap { it.items.asSequence() }
+            .filter { it.ok && (it.canonicalKey.ifBlank { it.name }) == key }
+            .toList()
+        return if (matches.isEmpty()) listOf(item) else matches
+    }
+
+    fun stepLivePlayerChannel(delta: Int) {
+        val cur = _playingLiveItem.value ?: return
+        val snap = _liveSnapshot.value ?: return
+        val uniqueChannels = LinkedHashMap<String, LiveChannelItem>()
+        for (grp in snap.groups) {
+            for (ch in grp.items) {
+                if (ch.ok) uniqueChannels.putIfAbsent(ch.canonicalKey.ifBlank { ch.name }, ch)
+            }
+        }
+        val list = uniqueChannels.values.toList()
+        if (list.isEmpty()) return
+        val curKey = cur.canonicalKey.ifBlank { cur.name }
+        val idx = list.indexOfFirst { (it.canonicalKey.ifBlank { it.name }) == curKey }.coerceAtLeast(0)
+        val nextIdx = (idx + delta + list.size) % list.size
+        _playingLiveItem.value = list[nextIdx]
+    }
+
+    fun writeLocalPackZipToUri(targetUri: Uri) {
+        if (_localPackProgress.value.running) {
+            emitToast("离线本地包正在构建中，请稍候")
+            return
+        }
+        val rootsSnap = _roots.value
+        val exportedSnap = _exportedConfig.value
+        if (rootsSnap.isEmpty() && (exportedSnap == null || exportedSnap.urls.isEmpty())) {
+            emitToast("请先扫描验证出可用影视源后再打包离线包")
+            return
+        }
+        _localPackProgress.value = LocalPackProgress(running = true, stageText = "准备构建离线本地包...", completed = 0, total = 5)
+        startTelemetryTicker()
+        appendLog("离线包", "启动 TVBox 全量离线 ZIP 构建（JSON解密 + JAR插件 + 直播）")
+
+        viewModelScope.launch {
+            try {
+                val liveGroups = _liveSnapshot.value?.groups.orEmpty()
+                val chosenLiveUrls = _selectedLiveUrls.value.ifEmpty {
+                    liveGroups.flatMapTo(LinkedHashSet()) { LivePlaylistParser.selectOptimalUrlsForGroup(it) }
+                }
+                val report = localPackager.buildFullLocalPackToBytes(
+                    roots = rootsSnap,
+                    fallbackExported = exportedSnap,
+                    liveGroups = liveGroups,
+                    selectedLiveUrls = chosenLiveUrls,
+                    httpsOnly = settings.value.httpsOnly,
+                    onProgress = { stage, cur, tot ->
+                        _localPackProgress.value = LocalPackProgress(running = true, stageText = stage, completed = cur, total = tot)
+                    }
+                )
+                cachedLocalPackZipBytes = report.zipBytes
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                        out.write(report.zipBytes)
+                        out.flush()
+                    } ?: error("无法打开 ZIP 文件输出流")
+                }
+                val summary = "已打包 ${report.repoCount} 单仓 + ${report.jarCount} JAR + ${report.liveChannelCount} 直播台 (${report.zipBytes.size / 1024}KB)"
+                _localPackProgress.value = LocalPackProgress(running = false, lastSummary = summary)
+                appendLog("离线包", summary)
+                emitToast("离线包导出成功！解压至根目录填 clan://localhost/TVBox/duo.json 即可")
+            } catch (e: Exception) {
+                _localPackProgress.value = LocalPackProgress(running = false)
+                appendLog("离线包", "失败：${e.message}", isError = true)
+                emitToast("离线包构建失败：${e.message}")
+            } finally {
+                stopTelemetryTickerIfIdle()
+                refreshTelemetryOnce()
+            }
+        }
+    }
+
     fun getExportDramaJsonOrNull(): String? {
         val ok = _dramaHubState.value.exportRepos.filter { it.available }
         val gwUrl = if (_lanShareState.value.running) _lanShareState.value.lanDirectSingleUrl else ""
         if (ok.isEmpty() && gwUrl.isBlank()) {
-            // 即便尚未完成外网多仓扫描，也允许直接导出免插件原生直连单仓 JSON
             return shortDramaEngine.buildStandaloneTvBoxSingleRepoJson()
         }
         return shortDramaEngine.buildTvBoxExportJson(ok, gwUrl)
     }
 
-    /**
-     * 生成免插件、免后台、永久独立可用的「影视仓原生漫剧/短剧直连单仓 JSON」
-     */
     fun getStandaloneTvBoxDirectSingleJson(): String {
         val liveUrl = if (_lanShareState.value.running) _lanShareState.value.lanDirectSingleUrl.substringBeforeLast('/') + "/live.txt" else ""
         return shortDramaEngine.buildStandaloneTvBoxSingleRepoJson(liveTxtUrl = liveUrl)
     }
 
     fun writeStandaloneTvBoxDirectSingleToUri(targetUri: Uri) {
-        val text = getStandaloneTvBoxDirectSingleJson()
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(text.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开文件输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) {
-                    emitToast("免插件直连单仓导出成功！影视仓填入 clan:// 本地路径或网络地址即可永久直看")
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) { emitToast("导出失败：${err.message}") }
-            }
-        }
+        writeStringToUri(targetUri, getStandaloneTvBoxDirectSingleJson(), "免插件漫短剧单仓导出成功！")
     }
 
     fun getExportDramaBclOrNull(): String? {
@@ -1509,68 +2368,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun writeExportDramaJsonToUri(targetUri: Uri) {
         val text = getExportDramaJsonOrNull() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(text.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开文件输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) { emitToast("短剧/漫剧 TVBox 配置导出成功") }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) { emitToast("导出失败：${err.message}") }
-            }
-        }
+        writeStringToUri(targetUri, text, "短剧/漫剧 TVBox 配置导出成功")
     }
 
     fun writeExportDramaBclToUri(targetUri: Uri) {
         val text = getExportDramaBclOrNull() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-                    out.write(text.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: error("无法打开 .bcl 文件输出流")
-            }.onSuccess {
-                withContext(Dispatchers.Main) { emitToast("短剧/漫剧 BCL 配置导出成功") }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) { emitToast("BCL 导出失败：${err.message}") }
-            }
-        }
+        writeStringToUri(targetUri, text, "短剧/漫剧 BCL 配置导出成功")
     }
 
-    // ==================== V4.1 本机(127.0.0.1) + 局域网(LAN) 一键直连影视仓网关服务 ====================
-
+    // ==================== V5.0 本机(127.0.0.1) + 局域网(LAN) 全生态网关 ====================
     private fun buildAllInOneYscMultiJson(baseOrigin: String): String {
         val cleanBase = baseOrigin.trimEnd('/')
         val entries = ArrayList<ExportedUrlEntry>()
-        // 1. 置顶助手实时直通单仓（包含全果系短剧网关 + 4大AI漫剧直连站 + 防试音直播）
         entries.add(
             ExportedUrlEntry(
-                name = "🚀 助手直通车｜漫剧+果系短剧+防试音直播",
+                name = "🚀 助手直通车｜漫剧+果系短剧+爱看机器人+防试音直播",
                 url = "$cleanBase/ysc_direct.json"
             )
         )
-        // 2. 合并已测速可用的影视源单仓
         val seen = HashSet<String>()
         _exportedConfig.value?.urls?.forEach { u ->
-            if (seen.add(u.url)) {
-                entries.add(u)
-            }
+            if (seen.add(u.url)) entries.add(u)
         }
-        // 3. 合并已测速可用的短剧/漫剧单仓
         _dramaHubState.value.exportRepos.filter { it.available }.forEach { r ->
-            if (seen.add(r.url)) {
-                entries.add(ExportedUrlEntry(name = "🎬 ${r.name}", url = r.url))
-            }
+            if (seen.add(r.url)) entries.add(ExportedUrlEntry(name = "🎬 ${r.name}", url = r.url))
         }
-        // 4. 若用户尚未执行全网扫描，自动附带精选高速主仓兜底，确保刚装好点「一键导入影视仓」就能立即看大片+漫短剧
         if (entries.size <= 1) {
             listOf(
+                "🌟 悟道者聚合主线" to "https://0.12yue.de5.net/0/666",
                 "🌟 饭太硬主线" to "http://www.饭太硬.net/tv",
                 "🌟 肥猫主线" to "http://肥猫.com",
-                "🌟 王二小放牛娃" to "https://9280.kstore.vip/newwex.json",
-                "🌟 潇洒影视专线" to "https://cnb.cool/fish2018/xs/-/git/raw/main/api.json"
+                "🌟 王二小放牛娃" to "https://9280.kstore.vip/newwex.json"
             ).forEach { (n, u) ->
                 if (seen.add(u)) entries.add(ExportedUrlEntry(name = n, url = u))
             }
@@ -1578,9 +2406,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return repository.formatExportConfigJson(ExportedUrlsConfig(urls = entries))
     }
 
-    /**
-     * 确保本机/局域网直连网关处于开启状态并返回最新状态（同手机移动流量下无需 Wi-Fi 亦可通过 127.0.0.1 直连影视仓）
-     */
     fun ensureDirectServerRunning(): LanShareState? {
         val existing = lanShareServer
         if (existing != null && existing.isRunning()) {
@@ -1599,7 +2424,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             existing.stop()
             lanShareServer = null
             _lanShareState.value = LanShareState(running = false)
-            emitToast("已关闭影视仓直连与局域网订阅服务")
+            appendLog("本地网关", "已关闭局域网与 127.0.0.1 订阅网关")
+            emitToast("已关闭直连与局域网订阅服务")
             return
         }
         startDirectServerInternal(silentToast = false)
@@ -1607,7 +2433,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startDirectServerInternal(silentToast: Boolean): LanShareState? {
         val ip = NetworkCapabilityDetector.findLocalLanIpv4().orEmpty()
-
         val server = LocalLanShareServer(
             vodJsonProvider = {
                 getExportConfigJsonOrNull() ?: buildAllInOneYscMultiJson("http://${ip.ifBlank { "127.0.0.1" }}:9898")
@@ -1615,24 +2440,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             vodBclProvider = {
                 getExportBclOrNull() ?: """{"app":"langhuan","version":1,"sources":[],"exportedAt":""}"""
             },
-            localPackZipProvider = {
-                cachedLocalPackZipBytes
-            },
+            localPackZipProvider = { cachedLocalPackZipBytes },
             liveM3uProvider = {
                 getExportM3uOrNull() ?: run {
                     val snap = _liveSnapshot.value ?: return@run "#EXTM3U\n"
-                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) {
-                        LivePlaylistParser.selectOptimalUrlsForGroup(it)
-                    }
+                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) { LivePlaylistParser.selectOptimalUrlsForGroup(it) }
                     LivePlaylistParser.buildM3uPlaylist(snap.groups, autoBest)
                 }
             },
             liveTxtProvider = {
                 getExportTvBoxTxtOrNull() ?: run {
                     val snap = _liveSnapshot.value ?: return@run ""
-                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) {
-                        LivePlaylistParser.selectOptimalUrlsForGroup(it)
-                    }
+                    val autoBest = snap.groups.flatMapTo(LinkedHashSet()) { LivePlaylistParser.selectOptimalUrlsForGroup(it) }
                     LivePlaylistParser.buildTvBoxTxtPlaylist(snap.groups, autoBest)
                 }
             },
@@ -1644,12 +2463,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val ok = _dramaHubState.value.exportRepos.filter { it.available }
                 shortDramaEngine.buildBiecuileExportJson(ok)
             },
-            yscAllInOneMultiProvider = { baseOrigin ->
-                buildAllInOneYscMultiJson(baseOrigin)
-            },
-            yscDirectSingleProvider = { baseOrigin ->
-                shortDramaEngine.buildGatewayTvBoxSingleRepoJson(baseOrigin)
-            },
+            yscAllInOneMultiProvider = { baseOrigin -> buildAllInOneYscMultiJson(baseOrigin) },
+            yscDirectSingleProvider = { baseOrigin -> shortDramaEngine.buildGatewayTvBoxSingleRepoJson(baseOrigin) },
             cmsGatewayHandler = { providerId, query, baseOrigin ->
                 shortDramaEngine.serveMacCmsGatewayJson(providerId, query, baseOrigin)
             },
@@ -1664,6 +2479,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val items = _comicSnapshot.value?.items?.filter { it.available && it.origin == ComicSourceOrigin.LEGADO }.orEmpty()
                 comicEngine.buildExportJson(items, ComicSourceOrigin.LEGADO)
             },
+            novelLegadoProvider = {
+                _novelScanSnapshot.value?.items?.let { novelEngine.buildExportLegadoJson(it) } ?: "[]"
+            },
+            musicLxProvider = {
+                _musicSourceSnapshot.value?.items?.let { audioMediaEngine.buildMusicExportJson(it) } ?: "[]"
+            },
+            tingshuProvider = {
+                _audiobookSourceSnapshot.value?.items?.let { audioMediaEngine.buildAudiobookExportJson(it) } ?: "[]"
+            },
+            danmuJsonProvider = {
+                prettyJson.encodeToString(_danmuSources.value)
+            },
             onRequestServed = { count ->
                 _lanShareState.value = _lanShareState.value.copy(requestCount = count)
             }
@@ -1672,20 +2499,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return server.start(preferredPort = 9898).fold(
             onSuccess = { port ->
                 lanShareServer = server
-                val newState = LanShareState(
-                    running = true,
-                    ipAddress = ip,
-                    port = port,
-                    requestCount = 0
-                )
+                val newState = LanShareState(running = true, ipAddress = ip, port = port, requestCount = 0)
                 _lanShareState.value = newState
+                appendLog("本地网关", "HTTP 订阅与 MacCMS 网关已就绪 -> 127.0.0.1:$port")
                 if (!silentToast) {
-                    val msg = if (ip.isNotBlank()) {
-                        "直连服务已开启：本机 127.0.0.1:$port / 电视 $ip:$port"
-                    } else {
-                        "本机直连已开启：http://127.0.0.1:$port/ysc_duo.json"
-                    }
-                    emitToast(msg)
+                    emitToast(
+                        if (ip.isNotBlank()) "直连服务已开启：本机 127.0.0.1:$port / 局域网 $ip:$port"
+                        else "本机直连已开启：http://127.0.0.1:$port/ysc_duo.json"
+                    )
                 }
                 newState
             },
@@ -1695,6 +2516,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 null
             }
         )
+    }
+
+    // ==================== 通用辅助方法 ====================
+    private fun writeStringToUri(targetUri: Uri, content: String, successToast: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("无法打开文件输出流")
+            }.onSuccess {
+                withContext(Dispatchers.Main) { emitToast(successToast) }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { emitToast("保存失败：${err.message}") }
+            }
+        }
+    }
+
+    fun clearRuntimeLogs() {
+        _runtimeLogs.value = emptyList()
+        emitToast("已清空运行日志")
+    }
+
+    private fun appendLog(tag: String, message: String, isError: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val entry = RuntimeLogEntry(
+            id = logSeq.getAndIncrement(),
+            timestampMs = now,
+            tag = tag,
+            message = message,
+            isError = isError
+        )
+        _runtimeLogs.value = (listOf(entry) + _runtimeLogs.value).take(120)
     }
 
     override fun onCleared() {
@@ -1708,13 +2562,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         telemetryJob = viewModelScope.launch {
             while (isActive) {
                 refreshTelemetryOnce()
-                delay(150L)
+                delay(180L)
             }
         }
     }
 
     private fun stopTelemetryTickerIfIdle() {
-        if (!_isRunning.value && !_isLiveRunning.value && !_isComicRunning.value && !_localPackProgress.value.running) {
+        val anyBusy = _isRunning.value ||
+            _isLiveRunning.value ||
+            _isComicRunning.value ||
+            _isNovelSourceRunning.value ||
+            _isMusicSourceRunning.value ||
+            _isAudiobookSourceRunning.value ||
+            _localPackProgress.value.running
+        if (!anyBusy) {
             telemetryJob?.cancel()
             telemetryJob = null
         }
@@ -1729,5 +2590,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun emitToast(msg: String) {
         _snackbarEvents.tryEmit(msg)
+    }
+
+    companion object {
+        fun formatTimestampShort(ms: Long): String {
+            return SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date(ms))
+        }
     }
 }

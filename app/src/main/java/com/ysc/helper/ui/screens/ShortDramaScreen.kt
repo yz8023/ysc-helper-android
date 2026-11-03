@@ -270,7 +270,7 @@ fun ShortDramaScreen(
             OutlinedTextField(
                 value = state.searchKeyword,
                 onValueChange = onKeywordChange,
-                placeholder = { Text("9 源并发搜 AI漫剧 / 竖屏短剧 / 国漫...", fontSize = 12.sp) },
+                placeholder = { Text("10 源并发搜 AI漫剧 / 短剧 / 电影热剧 / 国漫...", fontSize = 12.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = {
                     if (state.searchKeyword.isNotEmpty()) {
@@ -312,6 +312,7 @@ fun ShortDramaScreen(
                 ShortDramaEngine.CATEGORY_MANJU to "漫剧",
                 ShortDramaEngine.CATEGORY_AI to "AI漫剧",
                 ShortDramaEngine.CATEGORY_HOT to "热播短剧",
+                ShortDramaEngine.CATEGORY_FILM to "电影热剧",
                 ShortDramaEngine.CATEGORY_DONGMAN to "国产动漫",
                 ShortDramaEngine.CATEGORY_ALL to "精选推荐",
                 ShortDramaEngine.CATEGORY_FAVORITES to "⭐收藏(${state.favorites.size})",
@@ -354,7 +355,8 @@ fun ShortDramaScreen(
                 ShortDramaEngine.PROVIDER_FEIFAN to "非凡分集",
                 ShortDramaEngine.PROVIDER_ZY360 to "360爽文",
                 ShortDramaEngine.PROVIDER_XINGGUO to "星果精选",
-                ShortDramaEngine.PROVIDER_HONGGUO to "红果片单"
+                ShortDramaEngine.PROVIDER_HONGGUO to "红果片单",
+                ShortDramaEngine.PROVIDER_IKANBOT to "🤖爱看机器人"
             ).forEach { (pid, label) ->
                 FilterChip(
                     selected = state.selectedProviderFilter == pid,

@@ -34,6 +34,17 @@ object SourceSeedProvider {
      * V4.0 全网 2026 主流活跃单仓与多仓种子库（覆盖市面上头部名家主备域名与特色专线，共 80+ 条）
      */
     val DEFAULT_BASE_LINES: List<SeedLine> = listOf(
+        // === V5.0 新增：悟道者 (x.wudaozhe.net) 全系多域名防失联点播接口 ===
+        SeedLine("悟道者·X4更新专用", "https://0.12yue.de5.net/0/666"),
+        SeedLine("悟道者·X4菠菜Pro", "https://0.12yue.de5.net/5/x4pro.json"),
+        SeedLine("悟道者·X4主力仓", "https://0.12yue.de5.net/5/x4.json"),
+        SeedLine("悟道者·X4少儿专线", "https://0.12yue.de5.net/5/tv少儿.json"),
+        SeedLine("悟道者·灾备1线(cdz)", "https://0.cdz.qzz.io/5/x4.json"),
+        SeedLine("悟道者·灾备2线(wdzb)", "https://0.wdzb.eu.cc/5/x4.json"),
+        SeedLine("悟道者·嗷呜镜像", "http://www.英格里希嗷呜.top/tv"),
+        SeedLine("悟道者·王二小AI", "https://9280.kstore.vip/aiwex.json"),
+        SeedLine("悟道者·潇洒Sun", "https://9877.kstore.space/sun.json"),
+
         // === 一线头部主流单仓（已同步 2026 最新主备域名） ===
         SeedLine("饭太硬主线", "http://www.饭太硬.net/tv"),
         SeedLine("饭太硬备用1", "http://www.饭太硬.art/tv"),

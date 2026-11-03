@@ -18,7 +18,7 @@ import com.ysc.helper.viewmodel.MainViewModel
 
 /**
  * 纯原生 Jetpack Compose 主入口 Activity
- * V4.1：新增免插件漫短剧单仓 .json 导出、影视仓一键直连网关及竖屏连续追剧引擎
+ * V5.0 全能媒体工作站：4栏源用分离 + 漫短剧&爱看机器人 + 看漫画 + 小说阅读&整本TXT下载 + 听书音乐 + 整体收藏统计
  */
 class MainActivity : ComponentActivity() {
 
@@ -33,73 +33,85 @@ class MainActivity : ComponentActivity() {
                 val saveJsonLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportConfigToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportConfigToUri(targetUri)
                 }
 
                 val saveBclLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/octet-stream")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportBclToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportBclToUri(targetUri)
                 }
 
                 val saveLocalPackZipLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/zip")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeLocalPackZipToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeLocalPackZipToUri(targetUri)
                 }
 
                 val saveM3uLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("audio/x-mpegurl")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportM3uToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportM3uToUri(targetUri)
                 }
 
                 val saveDramaJsonLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportDramaJsonToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportDramaJsonToUri(targetUri)
                 }
 
                 val saveDramaBclLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/octet-stream")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportDramaBclToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportDramaBclToUri(targetUri)
                 }
 
                 val saveDirectSingleJsonLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeStandaloneTvBoxDirectSingleToUri(targetUri)
-                    }
+                    if (targetUri != null) mainViewModel.writeStandaloneTvBoxDirectSingleToUri(targetUri)
                 }
 
                 val saveYiciyuanComicLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.YICIYUAN)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.YICIYUAN)
                 }
 
                 val saveLegadoComicLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.CreateDocument("application/json")
                 ) { targetUri ->
-                    if (targetUri != null) {
-                        mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.LEGADO)
-                    }
+                    if (targetUri != null) mainViewModel.writeExportComicJsonToUri(targetUri, ComicSourceOrigin.LEGADO)
+                }
+
+                val saveNovelLegadoLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writeExportNovelLegadoJsonToUri(targetUri)
+                }
+
+                val saveMusicSourcesLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writeExportMusicSourcesToUri(targetUri)
+                }
+
+                val saveAudiobookSourcesLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writeExportAudiobookSourcesToUri(targetUri)
+                }
+
+                val saveOfflineNovelTxtLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("text/plain")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writePendingOfflineNovelTxtToUri(targetUri)
+                }
+
+                val saveFavoritesBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { targetUri ->
+                    if (targetUri != null) mainViewModel.writeGlobalFavoritesBackupToUri(targetUri)
                 }
 
                 MainScreen(
@@ -130,6 +142,21 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestCreateLegadoComicDocument = {
                         saveLegadoComicLauncher.launch("ysc_comic_legado_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateNovelLegadoDocument = {
+                        saveNovelLegadoLauncher.launch("ysc_novel_legado_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateMusicSourcesDocument = {
+                        saveMusicSourcesLauncher.launch("ysc_music_lx_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateAudiobookSourcesDocument = {
+                        saveAudiobookSourcesLauncher.launch("ysc_tingshu_${System.currentTimeMillis() / 1000}.json")
+                    },
+                    onRequestCreateOfflineNovelTxtDocument = { defaultName ->
+                        saveOfflineNovelTxtLauncher.launch(defaultName)
+                    },
+                    onRequestCreateFavoritesBackupDocument = {
+                        saveFavoritesBackupLauncher.launch("ysc_global_favorites_${System.currentTimeMillis() / 1000}.json")
                     },
                     onCopyToClipboard = { label, text ->
                         copyTextToClipboard(label, text)

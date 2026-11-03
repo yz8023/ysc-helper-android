@@ -7,6 +7,9 @@ object ComicSeedProvider {
      * 引擎支持自动解压明文 JSON、eNr... (Base64+Zlib) 与 H4sI... (Gzip)，提取 @js: 动态请求头并内置严格绿色内容过滤。
      */
     val DEFAULT_COMIC_FEED_URLS: List<String> = listOf(
+        // 0. V5.0 新增：悟道者 (x.wudaozhe.net) 精选 83 路精品开源阅读漫画书源 + 150 路去成人漫画目录
+        "https://gcore.jsdelivr.net/gh/yuedu520/yuedu/250424.json",
+        "https://fastly.jsdelivr.net/gh/yuedu520/yuedu/250424.json",
         // 1. 异次元漫画 2026 持续维护纯净图源库（ornman/yiciyuan-tuyuan，主仓 + 国内加速镜像）
         "https://ghfast.top/https://raw.githubusercontent.com/ornman/yiciyuan-tuyuan/main/yiciyuan_final.json",
         "https://raw.githubusercontent.com/ornman/yiciyuan-tuyuan/main/yiciyuan_final.json",

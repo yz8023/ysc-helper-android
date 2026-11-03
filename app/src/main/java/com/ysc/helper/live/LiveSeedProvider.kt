@@ -8,9 +8,16 @@ object LiveSeedProvider {
      * - 优先排列每 6 小时自动巡检的纯 IPv4 / 双栈源，覆盖央视全套、省级卫视、港澳台、影视轮播与体育纪实
      */
     val DEFAULT_LIVE_LIST_URLS: List<String> = listOf(
-        // 1. 国内直连 / 每日自动扫描纯 IPv4 源（高可用主力）
+        // 1. 国内直连 / 每日自动扫描纯 IPv4 源（高可用主力 + V5.0 悟道者 x.wudaozhe.net 直播矩阵）
         "https://live.zbds.top/tv/iptv4.m3u",
         "https://live.zbds.top/tv/iptv4.txt",
+        "https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/result.m3u",
+        "http://193.123.86.190:14888/TV/iptv.php",
+        "https://sub.ottiptv.cc/huyayqk.m3u",
+        "https://sub.ottiptv.cc/bililive.m3u",
+        "https://sub.ottiptv.cc/yylunbo.m3u",
+        "https://sub.ottiptv.cc/douyuyqk.m3u",
+        "http://home.jundie.top:81/Cat/tv/live.txt",
         "https://peterhchina.github.io/iptv/CNTV-V4.m3u",
         "https://peterhchina.github.io/iptv/IPTV-V4.m3u",
         "https://ghfast.top/https://raw.githubusercontent.com/vbskycn/iptv/master/tv/iptv4.m3u",

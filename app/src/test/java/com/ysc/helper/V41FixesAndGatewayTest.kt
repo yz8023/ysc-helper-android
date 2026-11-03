@@ -178,9 +178,10 @@ class V41FixesAndGatewayTest {
 
                 val directJson = URL("http://127.0.0.1:$port/ysc_direct.json").readText(StandardCharsets.UTF_8)
                 val directSites = Json.parseToJsonElement(directJson).jsonObject["sites"]!!.jsonArray
-                assertEquals(8, directSites.size)
+                assertEquals(9, directSites.size)
                 assertTrue(directJson.contains("http://127.0.0.1:$port/api/cms/yaguo"))
                 assertTrue(directJson.contains("http://127.0.0.1:$port/api/cms/heguo"))
+                assertTrue(directJson.contains("http://127.0.0.1:$port/api/cms/ikanbot"))
 
                 // MacCMS 网关查询路由校验
                 val cmsResp = URL("http://127.0.0.1:$port/api/cms/heguo?ac=videolist&pg=2").readText(StandardCharsets.UTF_8)

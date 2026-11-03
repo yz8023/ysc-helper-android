@@ -530,11 +530,17 @@ class LiveStreamProbeEngine(
 
     private suspend fun fetchPlaylistWithFastFallback(url: String, httpsOnly: Boolean): ByteArray? {
         val isRawGh = url.startsWith("https://raw.githubusercontent.com/", ignoreCase = true)
+        val specialHeaders = when {
+            url.contains("ottiptv.cc", ignoreCase = true) -> mapOf("User-Agent" to "okHttp/Mod-1.5.0.0")
+            url.contains("193.123.86.190", ignoreCase = true) -> mapOf("User-Agent" to "bingcha/1.1 (mianfeifenxiang)")
+            else -> emptyMap()
+        }
         val firstResp = httpClient.fetch(
             rawUrl = url,
             connectTimeoutMs = if (isRawGh) 2500L else 3800L,
             readTimeoutMs = 4500L,
-            httpsOnly = httpsOnly
+            httpsOnly = httpsOnly,
+            headers = specialHeaders
         )
         if (firstResp.ok && firstResp.bodyBytes.isNotEmpty()) {
             return firstResp.bodyBytes

@@ -483,6 +483,12 @@ data class LanShareState(
     val duanjuBclUrl: String get() = "http://$effectiveHost:$port/duanju.bcl"
     val comicYiciyuanUrl: String get() = "http://$effectiveHost:$port/comic_yiciyuan.json"
     val comicLegadoUrl: String get() = "http://$effectiveHost:$port/comic_legado.json"
+    val novelLegadoUrl: String get() = "http://$effectiveHost:$port/novel_legado.json"
+    val musicLxUrl: String get() = "http://$effectiveHost:$port/music_lx.json"
+    val tingshuUrl: String get() = "http://$effectiveHost:$port/tingshu.json"
+    val danmuUrl: String get() = "http://$effectiveHost:$port/danmu.json"
+    val tingshuJsonUrl: String get() = tingshuUrl
+    val danmuJsonUrl: String get() = danmuUrl
 }
 
 data class FilterState(
@@ -616,3 +622,265 @@ data class DramaHubState(
     val episodes: List<DramaEpisode> = emptyList(),
     val statusNote: String = ""
 )
+
+/* ==================== V5.0 新增：内置漫画阅读器 / 小说源与整本下载 / 听书与音乐 / 弹幕 / 全局统一收藏 ==================== */
+
+enum class SourceHubSubTab(val title: String) {
+    VOD("影视源"),
+    LIVE("直播源"),
+    COMIC("漫画源"),
+    NOVEL("小说源"),
+    AUDIO_MUSIC("音乐/听书源"),
+    WUDAOZHE_DANMU("悟道者/弹幕")
+}
+
+enum class WatchListenSubTab(val title: String) {
+    DRAMA_VOD("漫短剧与影视"),
+    AUDIOBOOK("在线听书"),
+    MUSIC("在线音乐")
+}
+
+enum class ReadHubSubTab(val title: String) {
+    COMIC_READER("看漫画"),
+    NOVEL_READER("读小说·整本下载")
+}
+
+enum class MeSubTab(val title: String) {
+    GLOBAL_FAVORITES("整体收藏"),
+    OFFLINE_SHELF("离线书架"),
+    SCAN_HISTORY("扫描历史"),
+    SETTINGS_LOGS("并发与日志")
+}
+
+/* ---------- 1. 内置漫画阅读器模型 ---------- */
+
+@Serializable
+data class ComicBookItem(
+    val id: String,
+    val providerId: String,
+    val providerName: String,
+    val sourceComicId: String,
+    val title: String,
+    val author: String = "",
+    val coverUrl: String = "",
+    val coverReferer: String = "",
+    val tags: String = "",
+    val intro: String = "",
+    val detailUrl: String = ""
+)
+
+@Serializable
+data class ComicChapterItem(
+    val index: Int,
+    val chapterId: String,
+    val title: String,
+    val chapterUrl: String = ""
+)
+
+data class ComicPageSet(
+    val imageUrls: List<String>,
+    val referer: String = "",
+    val userAgent: String = ""
+)
+
+data class ComicReaderSession(
+    val comic: ComicBookItem,
+    val chapters: List<ComicChapterItem>,
+    val currentChapter: ComicChapterItem,
+    val pageSet: ComicPageSet = ComicPageSet(emptyList()),
+    val loading: Boolean = false,
+    val error: String = ""
+)
+
+/* ---------- 2. 小说源抓取 + 小说搜读 + 多线程整本下载模型 ---------- */
+
+@Serializable
+data class NovelSourceItem(
+    val id: String,
+    val name: String,
+    val group: String = "小说",
+    val url: String,
+    val normalizedUrl: String,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val searchUrlRule: String = "",
+    val rawJsonText: String = "",
+    val errorNote: String = ""
+)
+
+@Serializable
+data class NovelScanSnapshot(
+    val timestamp: Long = 0L,
+    val durationMs: Long = 0L,
+    val totalDiscovered: Int = 0,
+    val availableCount: Int = 0,
+    val filteredAdultCount: Int = 0,
+    val items: List<NovelSourceItem> = emptyList()
+)
+
+@Serializable
+data class NovelBookItem(
+    val id: String,
+    val providerId: String,
+    val providerName: String,
+    val sourceBookId: String,
+    val title: String,
+    val author: String = "",
+    val coverUrl: String = "",
+    val category: String = "小说",
+    val wordCountText: String = "",
+    val intro: String = "",
+    val latestChapter: String = ""
+)
+
+@Serializable
+data class NovelChapterItem(
+    val index: Int,
+    val chapterId: String,
+    val title: String,
+    val chapterUrl: String = ""
+)
+
+@Serializable
+data class OfflineNovelRecord(
+    val book: NovelBookItem,
+    val fileName: String,
+    val chapterCount: Int,
+    val totalChars: Long,
+    val savedAtMs: Long
+)
+
+data class NovelDownloadProgress(
+    val running: Boolean = false,
+    val bookId: String = "",
+    val bookTitle: String = "",
+    val completedChapters: Int = 0,
+    val totalChapters: Int = 0,
+    val statusText: String = "",
+    val error: String = ""
+) {
+    val fraction: Float
+        get() = if (totalChapters > 0) (completedChapters.toFloat() / totalChapters.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class NovelReaderSession(
+    val book: NovelBookItem,
+    val chapters: List<NovelChapterItem>,
+    val currentChapter: NovelChapterItem,
+    val contentText: String = "",
+    val loading: Boolean = false,
+    val error: String = "",
+    val fromOfflineCache: Boolean = false
+)
+
+/* ---------- 3. 音乐源 / 听书源 / 悟道者弹幕库 / 在线音频试听模型 ---------- */
+
+@Serializable
+enum class AudioSourceKind(val label: String) {
+    MUSIC("音乐源"),
+    AUDIOBOOK("听书源")
+}
+
+@Serializable
+data class AudioSourceItem(
+    val id: String,
+    val name: String,
+    val kind: AudioSourceKind,
+    val formatTag: String,
+    val url: String,
+    val normalizedUrl: String,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val rawContent: String = "",
+    val note: String = ""
+)
+
+@Serializable
+data class AudioSourceSnapshot(
+    val timestamp: Long = 0L,
+    val durationMs: Long = 0L,
+    val totalCount: Int = 0,
+    val availableCount: Int = 0,
+    val items: List<AudioSourceItem> = emptyList()
+)
+
+@Serializable
+data class DanmuSourceItem(
+    val id: String,
+    val name: String,
+    val url: String,
+    val available: Boolean = false,
+    val latencyMs: Long = 0L,
+    val note: String = ""
+)
+
+@Serializable
+data class AudioPlayableItem(
+    val id: String,
+    val kind: AudioSourceKind,
+    val providerId: String,
+    val providerName: String,
+    val sourceId: String,
+    val albumId: String = "",
+    val title: String,
+    val artistOrAuthor: String = "",
+    val coverUrl: String = "",
+    val streamUrl: String = "",
+    val durationSec: Int = 0,
+    val remark: String = ""
+)
+
+data class AudioPlaybackSession(
+    val queue: List<AudioPlayableItem>,
+    val currentTrack: AudioPlayableItem,
+    val resolvedStreamUrl: String = "",
+    val resolving: Boolean = false,
+    val error: String = ""
+)
+
+/* ---------- 4. 全局统一收藏夹与全维度统计模型 ---------- */
+
+@Serializable
+enum class FavoriteCategory(val label: String) {
+    DRAMA_VOD("影视短剧"),
+    COMIC("漫画"),
+    NOVEL("小说"),
+    AUDIOBOOK("听书"),
+    MUSIC("音乐")
+}
+
+@Serializable
+data class GlobalFavoriteItem(
+    val id: String,
+    val category: FavoriteCategory,
+    val providerId: String,
+    val providerName: String,
+    val sourceId: String,
+    val title: String,
+    val subtitle: String = "",
+    val coverUrl: String = "",
+    val coverReferer: String = "",
+    val extraTag: String = "",
+    val directStreamUrl: String = "",
+    val lastProgressIndex: Int = 0,
+    val lastProgressTitle: String = "",
+    val addedAtMs: Long = System.currentTimeMillis()
+)
+
+data class GlobalFavoritesStatistics(
+    val totalCount: Int = 0,
+    val dramaVodCount: Int = 0,
+    val comicCount: Int = 0,
+    val novelCount: Int = 0,
+    val audiobookCount: Int = 0,
+    val musicCount: Int = 0
+)
+
+data class RuntimeLogEntry(
+    val id: Long,
+    val timestampMs: Long,
+    val tag: String,
+    val message: String,
+    val isError: Boolean = false
+)
+

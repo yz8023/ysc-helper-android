@@ -71,14 +71,20 @@ class ShortDramaEngine(
         const val PROVIDER_ZY360 = "zy360"
         const val PROVIDER_XINGGUO = "xingguo"
         const val PROVIDER_HONGGUO = "hongguo"
+        const val PROVIDER_IKANBOT = "ikanbot"
 
         const val CATEGORY_MANJU = "漫剧"
         const val CATEGORY_AI = "AI漫剧"
         const val CATEGORY_HOT = "热播短剧"
         const val CATEGORY_ALL = "精选推荐"
         const val CATEGORY_DONGMAN = "国产动漫"
+        const val CATEGORY_FILM = "电影热剧"
         const val CATEGORY_FAVORITES = "⭐收藏"
         const val CATEGORY_HISTORY = "🕒历史"
+
+        private const val IKANBOT_BASE_URL = "https://www1.ikanbot.com"
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
         private const val BAOFENG_CMS_URL = "https://bfzyapi.com/api.php/provide/vod/"
         private const val LIANGZI_CMS_URL = "https://cj.lziapi.com/api.php/provide/vod/"
@@ -165,6 +171,25 @@ class ShortDramaEngine(
             val sb = StringBuilder(32)
             for (b in digest) {
                 sb.append(String.format("%02x", b.toInt() and 0xFF))
+            }
+            return sb.toString()
+        }
+
+        /**
+         * 逆向移植自《真果鉴_0.2.171.apk》(libduanju_core.so / provider_ikanbot.go) 的爱看机器人播放令牌偏移签名算法：
+         * 取影片数字 ID 末尾 4 位，逐位计算 offset += (digit % 3) + 1，截取 e_token 对应 8 字节片段拼接为 32 位签名 token。
+         */
+        fun computeIkanbotToken(videoId: String, seed: String): String? {
+            val trimmedId = videoId.trim()
+            if (trimmedId.length !in 4..12 || !trimmedId.all { it.isDigit() }) return null
+            val sb = StringBuilder(32)
+            var offset = 0
+            for (ch in trimmedId.takeLast(4)) {
+                val digit = ch - '0'
+                offset += (digit % 3) + 1
+                if (offset + 8 > seed.length) return null
+                sb.append(seed.substring(offset, offset + 8))
+                offset += 8
             }
             return sb.toString()
         }
@@ -330,6 +355,7 @@ class ShortDramaEngine(
                 add(Triple(PROVIDER_XINGGUO, "星果(星星)", "多读精选·免登直连"))
             }
             add(Triple(PROVIDER_HONGGUO, "红果漫剧片单", "官方漫剧·跨源无缝播"))
+            add(Triple(PROVIDER_IKANBOT, "爱看机器人", "真果鉴绿色影视·28路M3U8直连"))
         }
         defs.map { (id, name, tag) ->
             async(threadPoolManager.probeIoDispatcher) {
@@ -345,6 +371,7 @@ class ShortDramaEngine(
                         PROVIDER_ZY360 -> fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 46, page = 1)
                         PROVIDER_XINGGUO -> fetchXingguoCatalog()
                         PROVIDER_HONGGUO -> fetchHongguoCategory(CATEGORY_MANJU, page = 1)
+                        PROVIDER_IKANBOT -> fetchIkanbotCatalog("movie-热门", page = 1)
                         else -> emptyList()
                     }
                     val cost = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
@@ -517,10 +544,31 @@ class ShortDramaEngine(
                         runCatching { fetchMacCmsCatalog(PROVIDER_ZY360, ZY360_CMS_URL, typeId = 38, page = 1) }.getOrDefault(emptyList())
                     })
                 }
+                if (want(PROVIDER_IKANBOT)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchIkanbotCatalog("tv-日本动画", page = 1) }.getOrDefault(emptyList())
+                    })
+                }
+            }
+
+            CATEGORY_FILM -> {
+                if (want(PROVIDER_IKANBOT)) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchIkanbotCatalog("movie-热门", page = 1) }.getOrDefault(emptyList())
+                    })
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchIkanbotCatalog("tv-热门", page = 1) }.getOrDefault(emptyList())
+                    })
+                }
             }
 
             else -> {
                 // 热播短剧 / 精选推荐：优先 60~100 集独立分集竖屏短剧引擎（芽果、河果、猫果、非凡、星果）+ 暴风/量子/360
+                if (want(PROVIDER_IKANBOT) && providerFilter == PROVIDER_IKANBOT) {
+                    tasks.add(async(threadPoolManager.probeIoDispatcher) {
+                        runCatching { fetchIkanbotCatalog("tv-热门", page = 1) }.getOrDefault(emptyList())
+                    })
+                }
                 if (want(PROVIDER_YAGUO)) {
                     tasks.add(async(threadPoolManager.probeIoDispatcher) {
                         runCatching { fetchYaguoCatalog(page = 1) }.getOrDefault(emptyList())
@@ -631,6 +679,11 @@ class ShortDramaEngine(
                 runCatching { searchHongguo(kw) }.getOrDefault(emptyList())
             })
         }
+        if (want(PROVIDER_IKANBOT)) {
+            jobs.add(async(threadPoolManager.probeIoDispatcher) {
+                runCatching { searchIkanbot(kw) }.getOrDefault(emptyList())
+            })
+        }
 
         cacheDramas(interleaveLists(jobs.awaitAll()))
     }
@@ -651,6 +704,7 @@ class ShortDramaEngine(
             PROVIDER_MAOGUO -> fetchMaoguoEpisodes(drama.sourceId)
             PROVIDER_XINGGUO -> fetchXingguoEpisodes(drama.sourceId)
             PROVIDER_HONGGUO -> fetchHongguoEpisodes(drama)
+            PROVIDER_IKANBOT -> fetchIkanbotEpisodes(drama.sourceId)
             else -> emptyList()
         }
         if (loaded.isNotEmpty()) {
@@ -939,6 +993,16 @@ class ShortDramaEngine(
                     put("quickSearch", 1)
                 }
             )
+            add(
+                buildJsonObject {
+                    put("key", "ysc_gw_ikanbot")
+                    put("name", "🤖 爱看机器人｜真果鉴绿色影视(助手网关)")
+                    put("type", 1)
+                    put("api", "$cleanBase/api/cms/$PROVIDER_IKANBOT")
+                    put("searchable", 1)
+                    put("quickSearch", 1)
+                }
+            )
         }
 
         val payload = buildJsonObject {
@@ -1037,6 +1101,7 @@ class ShortDramaEngine(
                     PROVIDER_HEGUO -> searchHeguo(wd)
                     PROVIDER_MAOGUO -> searchMaoguo(wd)
                     PROVIDER_XINGGUO -> searchXingguo(wd)
+                    PROVIDER_IKANBOT -> searchIkanbot(wd)
                     else -> searchDramas(wd, providerId)
                 }
                 typeId == "2" && providerId == PROVIDER_YAGUO -> searchYaguo("漫").ifEmpty { fetchYaguoCatalog(pg) }
@@ -1045,6 +1110,7 @@ class ShortDramaEngine(
                     PROVIDER_HEGUO -> fetchHeguoCatalog(pg)
                     PROVIDER_MAOGUO -> fetchMaoguoCatalog(pg)
                     PROVIDER_XINGGUO -> fetchXingguoCatalog()
+                    PROVIDER_IKANBOT -> fetchIkanbotCatalog("tv-热门", pg)
                     else -> browseDramas(CATEGORY_HOT, providerId)
                 }
             }
@@ -1123,6 +1189,7 @@ class ShortDramaEngine(
         PROVIDER_ZY360 -> "360漫短剧"
         PROVIDER_XINGGUO -> "星果短剧"
         PROVIDER_HONGGUO -> "红果漫剧"
+        PROVIDER_IKANBOT -> "爱看机器人"
         else -> "短剧"
     }
 
@@ -2145,6 +2212,203 @@ class ShortDramaEngine(
             )
         }
         return out.sortedBy { it.index }
+    }
+
+    /* ==================== V5.0 新增：真果鉴 0.2.171 逆向移植「爱看机器人」(ikanbot) 绿色多线路引擎 ==================== */
+
+    private val ikanbotCardRegex = Regex(
+        """<a[^>]+href=["']/play/(\d{4,12})["'][^>]*>([\s\S]{0,900}?)</a>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ikanbotSearchBlockRegex = Regex(
+        """<div[^>]+class=["'][^"']*media[^"']*["'][^>]*>([\s\S]{0,1600}?)</div>\s*</div>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ikanbotImgAltRegex = Regex("""alt=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ikanbotDataSrcRegex = Regex("""(?:data-src|src)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ikanbotTitleTextRegex = Regex("""class=["'][^"']*title-text[^"']*["'][^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
+    private val ikanbotPTagRegex = Regex("""<p[^>]*>([^<]+)</p>""", RegexOption.IGNORE_CASE)
+    private val ikanbotETokenRegex = Regex("""id=["']e_token["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val ikanbotMTypeRegex = Regex("""id=["']mtype["'][^>]*value=["']([12])["']""", RegexOption.IGNORE_CASE)
+
+    private suspend fun fetchIkanbotCatalog(tag: String = "movie-热门", page: Int = 1): List<DramaItem> {
+        val parts = tag.split('-', limit = 2)
+        val prefix = parts.getOrNull(0).orEmpty().ifBlank { "movie" }
+        val encodedLabel = URLEncoder.encode(parts.getOrNull(1).orEmpty().ifBlank { "热门" }, "UTF-8")
+        val path = if (page > 1) {
+            "/hot/index-$prefix-$encodedLabel-p-$page.html"
+        } else {
+            "/hot/index-$prefix-$encodedLabel.html"
+        }
+        val resp = httpClient.fetch(
+            rawUrl = "$IKANBOT_BASE_URL$path",
+            connectTimeoutMs = 5000L,
+            readTimeoutMs = 6500L,
+            headers = mapOf(
+                "User-Agent" to DESKTOP_CHROME_UA,
+                "Referer" to "$IKANBOT_BASE_URL/"
+            )
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+        return parseIkanbotHtmlItems(html, if (prefix == "movie") "电影热剧" else "热播剧集", isSearch = false)
+    }
+
+    private suspend fun searchIkanbot(keyword: String): List<DramaItem> {
+        val encoded = URLEncoder.encode(keyword.trim(), "UTF-8")
+        val resp = httpClient.fetch(
+            rawUrl = "$IKANBOT_BASE_URL/search?q=$encoded",
+            connectTimeoutMs = 5000L,
+            readTimeoutMs = 6500L,
+            headers = mapOf(
+                "User-Agent" to DESKTOP_CHROME_UA,
+                "Referer" to "$IKANBOT_BASE_URL/"
+            )
+        )
+        if (!resp.ok || resp.bodyBytes.isEmpty()) return emptyList()
+        val html = String(resp.bodyBytes, StandardCharsets.UTF_8)
+        return parseIkanbotHtmlItems(html, "电影热剧", isSearch = true)
+    }
+
+    private fun parseIkanbotHtmlItems(html: String, defaultCategory: String, isSearch: Boolean): List<DramaItem> {
+        val out = ArrayList<DramaItem>()
+        val seen = HashSet<String>()
+        if (isSearch) {
+            for (m in ikanbotSearchBlockRegex.findAll(html)) {
+                val block = m.groupValues[1]
+                val vid = Regex("""href=["']/play/(\d{4,12})["']""").find(block)?.groupValues?.getOrNull(1) ?: continue
+                if (!seen.add(vid)) continue
+                val title = (ikanbotTitleTextRegex.find(block)?.groupValues?.getOrNull(1)
+                    ?: ikanbotImgAltRegex.find(block)?.groupValues?.getOrNull(1)).orEmpty().trim()
+                if (title.isBlank() || BLOCKED_KEYWORDS.any { title.contains(it, ignoreCase = true) }) continue
+                val rawCover = ikanbotDataSrcRegex.find(block)?.groupValues?.getOrNull(1).orEmpty().trim()
+                val cover = normalizeIkanbotCover(rawCover)
+                out.add(
+                    DramaItem(
+                        id = "$PROVIDER_IKANBOT:$vid",
+                        providerId = PROVIDER_IKANBOT,
+                        providerName = "爱看机器人",
+                        sourceId = vid,
+                        title = title,
+                        coverUrl = cover,
+                        category = defaultCategory,
+                        remark = "多线路M3U8"
+                    )
+                )
+            }
+        }
+        if (out.isEmpty()) {
+            for (m in ikanbotCardRegex.findAll(html)) {
+                val vid = m.groupValues[1]
+                val inner = m.groupValues[2]
+                if (!seen.add(vid)) continue
+                val title = (ikanbotImgAltRegex.find(inner)?.groupValues?.getOrNull(1)
+                    ?: ikanbotPTagRegex.find(inner)?.groupValues?.getOrNull(1)
+                    ?: ikanbotTitleTextRegex.find(inner)?.groupValues?.getOrNull(1)).orEmpty().trim()
+                if (title.isBlank() || BLOCKED_KEYWORDS.any { title.contains(it, ignoreCase = true) }) continue
+                val rawCover = ikanbotDataSrcRegex.find(inner)?.groupValues?.getOrNull(1).orEmpty().trim()
+                out.add(
+                    DramaItem(
+                        id = "$PROVIDER_IKANBOT:$vid",
+                        providerId = PROVIDER_IKANBOT,
+                        providerName = "爱看机器人",
+                        sourceId = vid,
+                        title = title,
+                        coverUrl = normalizeIkanbotCover(rawCover),
+                        category = defaultCategory,
+                        remark = "高清直连"
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    private fun normalizeIkanbotCover(raw: String): String {
+        if (raw.isBlank()) return ""
+        return when {
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("/") -> "$IKANBOT_BASE_URL$raw"
+            else -> raw
+        }
+    }
+
+    private suspend fun fetchIkanbotEpisodes(videoId: String): List<DramaEpisode> {
+        val cleanId = videoId.trim()
+        val playPageUrl = "$IKANBOT_BASE_URL/play/$cleanId"
+        val pageResp = httpClient.fetch(
+            rawUrl = playPageUrl,
+            connectTimeoutMs = 5000L,
+            readTimeoutMs = 6500L,
+            headers = mapOf(
+                "User-Agent" to DESKTOP_CHROME_UA,
+                "Referer" to "$IKANBOT_BASE_URL/"
+            )
+        )
+        if (!pageResp.ok || pageResp.bodyBytes.isEmpty()) return emptyList()
+        val html = String(pageResp.bodyBytes, StandardCharsets.UTF_8)
+        val eToken = ikanbotETokenRegex.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val mType = ikanbotMTypeRegex.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty().ifBlank { "2" }
+        val signedToken = computeIkanbotToken(cleanId, eToken) ?: return emptyList()
+
+        val apiResp = httpClient.fetch(
+            rawUrl = "$IKANBOT_BASE_URL/api/getResN?videoId=$cleanId&mtype=$mType&token=$signedToken",
+            connectTimeoutMs = 5000L,
+            readTimeoutMs = 6500L,
+            headers = mapOf(
+                "User-Agent" to DESKTOP_CHROME_UA,
+                "Referer" to playPageUrl
+            )
+        )
+        if (!apiResp.ok || apiResp.bodyBytes.isEmpty()) return emptyList()
+        val root = runCatching {
+            compactJson.parseToJsonElement(String(apiResp.bodyBytes, StandardCharsets.UTF_8)) as? JsonObject
+        }.getOrNull() ?: return emptyList()
+        val listArr = root.obj("data")?.arr("list") ?: root.arr("list") ?: return emptyList()
+
+        // 选择包含最多有效 m3u8/mp4 分集的最优线路
+        var bestEpisodes: List<DramaEpisode> = emptyList()
+        for (item in listArr) {
+            val itemObj = item as? JsonObject ?: continue
+            val resDataStr = itemObj.str("resData")
+            if (resDataStr.isBlank()) continue
+            val resArr = runCatching {
+                compactJson.parseToJsonElement(resDataStr) as? JsonArray
+            }.getOrNull() ?: continue
+            for (resEl in resArr) {
+                val resObj = resEl as? JsonObject ?: continue
+                val rawUrlStr = resObj.str("url")
+                if (rawUrlStr.isBlank()) continue
+                val parsedLine = ArrayList<DramaEpisode>()
+                val pairs = rawUrlStr.split('#')
+                for ((idx, pair) in pairs.withIndex()) {
+                    val trimmedPair = pair.trim()
+                    if (trimmedPair.isEmpty()) continue
+                    val epTitle = if (trimmedPair.contains('$')) trimmedPair.substringBefore('$').trim() else "第${idx + 1}集"
+                    val addr = if (trimmedPair.contains('$')) {
+                        trimmedPair.substringAfter('$').substringBefore('$').trim()
+                    } else {
+                        trimmedPair
+                    }
+                    if (addr.startsWith("http://", ignoreCase = true) || addr.startsWith("https://", ignoreCase = true)) {
+                        parsedLine.add(
+                            DramaEpisode(
+                                index = parsedLine.size + 1,
+                                title = epTitle.ifBlank { "第${parsedLine.size + 1}集" },
+                                playTokenOrUrl = addr,
+                                referer = "$IKANBOT_BASE_URL/",
+                                userAgent = DESKTOP_CHROME_UA
+                            )
+                        )
+                    }
+                }
+                if (parsedLine.size > bestEpisodes.size) {
+                    bestEpisodes = parsedLine
+                }
+            }
+        }
+        return bestEpisodes
     }
 
     /* ==================== JSON 辅助工具 ==================== */
